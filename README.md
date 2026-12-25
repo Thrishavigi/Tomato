@@ -6,7 +6,7 @@ a queue-driven dispatch worker that offers each READY order to the nearest free 
 Server-Sent Events tracking with a live ETA, HMAC-signed payment webhooks, and an AI support
 endpoint that answers only from real order data.
 
-- **Live:** `https://<your-app>.onrender.com` (first request after idle can take ~30 s on the free tier)
+- **Live:** https://tomato-live-k7ou.onrender.com
 - **API docs (OpenAPI):** `/docs` · raw spec: `/docs/json`
 - **Live tracking demo page:** `/demo/?order=<id>&token=<customer jwt>`
 - **Architecture, data model, trade-offs:** [ARCHITECTURE.md](ARCHITECTURE.md)
@@ -151,8 +151,9 @@ curl -XPOST $H/api/riders/$RIDER/offers/$OFFER/accept -H "authorization: Bearer 
 | Bonus | Surge-aware assignment | ✅ | waiting orders / online riders > 1.5 widens the search radius; shown in `/api/admin/stats` |
 | Bonus | Rate limiting | ✅ | per user (JWT subject) or IP; stricter on login and support |
 
-**Measured locally** (`npm run simulate`, 100 riders, 200 orders): 200/200 delivered, 0 double
-assignments, 0 riders over capacity, 0 5xx, READY→accepted p50 0.7 s / p95 4.2 s.
+**Measured on the live deployment** (Render free tier, Singapore; `RIDERS=100 ORDERS=300 ORDER_WINDOW_S=120 npm run simulate`):
+300/300 orders delivered, **0 double assignments, 0 riders over capacity, 0 accept conflicts, 0 5xx**
+across 34,922 requests; READY → rider accepted **p50 1.0 s, p95 1.9 s**.
 
 ## Tests
 
