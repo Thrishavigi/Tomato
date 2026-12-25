@@ -196,8 +196,10 @@ plausible (1.5-25 m/s), else 20 km/h.
 
 ## AI support
 
-`POST /api/support/ask` runs a Claude tool-use loop (`claude-opus-5-5`, low effort, server-side
-refusal fallback) with tools `list_my_orders`, `get_order_status`, `get_rider_location`,
+`POST /api/support/ask` runs an LLM tool-use loop: Claude (`claude-opus-5-5`) when `ANTHROPIC_API_KEY` is set,
+otherwise any OpenAI-compatible API. The live deployment uses **Gemini** (`gemini-3.5-flash-lite`, falling back
+to `gemini-3.5-flash`, thinking off: ~1-4 s per answer). Overloaded/rate-limited models are skipped for 60 s,
+and the whole LLM conversation has a 15 s budget, after which the planner answers. Tools: `list_my_orders`, `get_order_status`, `get_rider_location`,
 `get_order_timeline` and `classify_delay`. Every tool is scoped to the asking user (it goes through
 the same `getOrderForUser` access check as the REST API).
 
@@ -211,7 +213,9 @@ Both paths answer **through tool calls**:
 "Never invent a status", enforced three ways:
 1. The response's `status` field is read from the database, never from model text.
 2. An LLM answer is used only if the model called `get_order_status` or `classify_delay` for that order.
-3. A **contradiction guard** re-reads the order and discards an LLM answer that claims a state the order
+3. Tools return ready-made IST times (`eta_time_ist`, `promised_time_ist`) and lateness comes only from
+   `classify_delay`, so the model never computes times itself (it got UTC→IST conversion wrong in testing).
+4. A **contradiction guard** re-reads the order and discards an LLM answer that claims a state the order
    isn't in (for example "has been delivered" while it is READY), then the planner answers instead.
    Future-tense phrasing ("will be delivered in 12 min") is allowed.
 

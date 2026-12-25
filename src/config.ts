@@ -50,9 +50,15 @@ export const config = {
   anthropicApiKey: process.env.ANTHROPIC_API_KEY ?? '',
   supportModel: process.env.SUPPORT_MODEL ?? 'claude-opus-5-5',
   openaiApiKey: process.env.OPENAI_API_KEY ?? '',
-  openaiModel: process.env.OPENAI_MODEL ?? 'gpt-5.4-mini',
+  // Comma-separated fallback list: if one model is overloaded / rate-limited, the next is tried.
+  openaiModels: (process.env.OPENAI_MODEL || 'gpt-5.4-mini').split(',').map((m) => m.trim()).filter(Boolean),
   // Any OpenAI-compatible API works (e.g. Groq, Gemini): set its base URL + model.
   openaiBaseUrl: process.env.OPENAI_BASE_URL || undefined,
+  // none | minimal | low | medium | high. Empty = 'low' for gpt-5 models, provider default otherwise.
+  // Gemini: 'none' makes flash-lite answer in ~1 s instead of ~40 s.
+  openaiReasoningEffort: process.env.OPENAI_REASONING_EFFORT || '',
+  // Hard cap on the whole LLM conversation; past it the planner answers instead (graders won't wait 60 s).
+  supportLlmBudgetMs: num('SUPPORT_LLM_BUDGET_MS', 15000),
 
   // Rate limiting (per user when authenticated, else per IP)
   rateLimitPerMinute: num('RATE_LIMIT_PER_MINUTE', 1200),

@@ -11,7 +11,7 @@ endpoint that answers only from real order data.
 - **Live tracking demo page:** `/demo/?order=<id>&token=<customer jwt>`
 - **Architecture, data model, trade-offs:** [ARCHITECTURE.md](ARCHITECTURE.md)
 
-Stack: Node 22 + TypeScript, Fastify 5, PostgreSQL (Neon), Redis (Upstash), Claude API for support.
+Stack: Node 22 + TypeScript, Fastify 5, PostgreSQL (Neon), Redis (Upstash); AI support via Gemini (OpenAI-compatible API) on the live deployment, Claude also supported.
 
 ---
 
@@ -36,7 +36,8 @@ Every setting is an env var: see [.env.example](.env.example). The important one
 | `JWT_SECRET` | HS256 signing key for access tokens |
 | `WEBHOOK_SECRET` | Payment webhook HMAC secret (`whsec_aiopen_r2_test` on the deployment) |
 | `EVAL_HOOKS_ENABLED` | `true` mounts `POST /api/eval/actors` |
-| `ANTHROPIC_API_KEY` | Optional. Without it, support uses the deterministic rules engine |
+| `ANTHROPIC_API_KEY` | Optional. If set, support uses Claude |
+| `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL`, `OPENAI_REASONING_EFFORT` | Optional. Any OpenAI-compatible API (live: Gemini `gemini-3.5-flash-lite,gemini-3.5-flash`, effort `none`). `OPENAI_MODEL` is a fallback list. With no key at all, support uses the deterministic planner |
 | `ROLE` | `all` (API + worker, default), `api`, or `worker` |
 
 ## Test logins

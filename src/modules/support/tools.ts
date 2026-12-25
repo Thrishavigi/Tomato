@@ -56,6 +56,10 @@ export async function delayReportFor(o: OrderRow): Promise<DelayReport> {
   });
 }
 
+// Pre-formatted local times so the model never has to convert UTC timestamps (it gets that wrong).
+const ist = (d: Date | string | null | undefined) =>
+  d ? new Date(d).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Asia/Kolkata' }) : null;
+
 export async function runTool(user: AuthUser, name: string, input: Record<string, unknown>): Promise<unknown> {
   if (name === 'list_my_orders') {
     const rows = await listOrdersForUser(user, undefined, 5);
@@ -69,6 +73,11 @@ export async function runTool(user: AuthUser, name: string, input: Record<string
       return {
         order_id: o.id,
         status: o.status,
+        now_ist: ist(new Date()),
+        eta_minutes: eta ? Math.max(1, Math.round(eta.eta_seconds / 60)) : null,
+        eta_time_ist: eta ? ist(eta.eta_at) : null,
+        promised_time_ist: ist(o.promised_at),
+        delivered_time_ist: ist(o.delivered_at),
         payment_status: o.payment_status,
         rider_assigned: !!o.rider_id,
         total: o.total,
@@ -94,8 +103,10 @@ export async function runTool(user: AuthUser, name: string, input: Record<string
     }
     case 'get_order_timeline':
       return (await timeline(o.id)).map((e) => ({ type: e.type, at: e.created_at, ...(e.data?.to ? { to: e.data.to } : {}) }));
-    case 'classify_delay':
-      return delayReportFor(o);
+    case 'classify_delay': {
+      const r = await delayReportFor(o);
+      return { ...r, promised_time_ist: ist(r.promised_at) };
+    }
     default:
       throw new Error(`Unknown tool ${name}`);
   }
