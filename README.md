@@ -1,17 +1,81 @@
-# Tomato Live: order dispatch & live tracking backend
+<p align="center">
+  <img src="docs/images/banner.svg" alt="Tomato Live: order dispatch and live tracking backend" width="100%" />
+</p>
 
-Backend for a food-delivery platform doing ~50k orders/day in one city: idempotent order API,
-a queue-driven dispatch worker that offers each READY order to the nearest free rider
-(30 s to accept, then the next rider), Redis GEO rider locations with offline detection,
-Server-Sent Events tracking with a live ETA, HMAC-signed payment webhooks, and an AI support
-endpoint that answers only from real order data.
+<p align="center">
+  <a href="https://tomato-live-k7ou.onrender.com/docs"><img alt="Live demo" src="https://img.shields.io/badge/live-tomato--live.onrender.com-e23744?style=for-the-badge&logo=render&logoColor=white" /></a>
+  <img alt="Tests" src="https://img.shields.io/badge/tests-46%20passing-16a34a?style=for-the-badge&logo=vitest&logoColor=white" />
+  <img alt="Double assignments" src="https://img.shields.io/badge/double%20assignments-0-7c3aed?style=for-the-badge" />
+</p>
+<p align="center">
+  <img alt="Node 22" src="https://img.shields.io/badge/Node-22-339933?logo=nodedotjs&logoColor=white" />
+  <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-5-3178c6?logo=typescript&logoColor=white" />
+  <img alt="Fastify" src="https://img.shields.io/badge/Fastify-5-000000?logo=fastify&logoColor=white" />
+  <img alt="PostgreSQL" src="https://img.shields.io/badge/PostgreSQL-Neon-4169e1?logo=postgresql&logoColor=white" />
+  <img alt="Redis" src="https://img.shields.io/badge/Redis-GEO-dc382d?logo=redis&logoColor=white" />
+  <img alt="Gemini" src="https://img.shields.io/badge/AI%20support-Gemini-8e75b2?logo=googlegemini&logoColor=white" />
+  <img alt="OpenAPI" src="https://img.shields.io/badge/OpenAPI-%2Fdocs-85ea2d?logo=swagger&logoColor=black" />
+</p>
 
-- **Live:** https://tomato-live-k7ou.onrender.com
-- **API docs (OpenAPI):** `/docs` · raw spec: `/docs/json`
-- **Live tracking demo page:** `/demo/?order=<id>&token=<customer jwt>`
-- **Architecture, data model, trade-offs:** [ARCHITECTURE.md](ARCHITECTURE.md)
+<p align="center">
+  <b><a href="https://tomato-live-k7ou.onrender.com/docs">📘 API docs</a></b> ·
+  <b><a href="https://tomato-live-k7ou.onrender.com/demo/ops.html">🗺️ Live ops map</a></b> ·
+  <b><a href="https://tomato-live-k7ou.onrender.com/demo/">🛵 Tracking page</a></b> ·
+  <b><a href="ARCHITECTURE.md">🏗️ Architecture</a></b> ·
+  <b><a href="#test-logins">🔑 Test logins</a></b>
+</p>
 
-Stack: Node 22 + TypeScript, Fastify 5, PostgreSQL (Neon), Redis (Upstash); AI support via Gemini (OpenAI-compatible API) on the live deployment, Claude also supported.
+A backend for a food-delivery platform doing **~50k orders/day in one city**. When food is ready, the
+**nearest free rider gets it within seconds**. No order ever goes to two riders, no rider carries
+more than they can, and the customer watches the rider move live with an updating ETA.
+
+## ✨ See it live
+
+<p align="center">
+  <img src="docs/images/tracking.gif" alt="Customer tracking page: rider moves live on the map, ETA counts down, status steps go from cooking to delivered" width="90%" />
+  <br /><sub><b>Customer view</b>: every rider ping (every 5 s) streams over SSE; the ETA and status update live.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/ops.gif" alt="Ops map: 70 simulated riders coloured by load, orders, surge and delay summary updating every 3 s" width="90%" />
+  <br /><sub><b>Ops view</b> (<code>/demo/ops.html</code>): 70 simulated riders coloured by load, orders, zone surge and the AI delay summary, refreshed every 3 s.</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="docs/images/tracking-cooking.png" alt="Restaurant is cooking" /><br /><sub>👩‍🍳 Paid, restaurant cooking</sub></td>
+    <td align="center" width="33%"><img src="docs/images/tracking.png" alt="Rider on the way" /><br /><sub>🛵 On the way, 6 min ETA</sub></td>
+    <td align="center" width="33%"><img src="docs/images/tracking-delivered.png" alt="Delivered" /><br /><sub>🎉 Delivered</sub></td>
+  </tr>
+</table>
+
+## 📊 At a glance
+
+| What | Proof |
+|---|---|
+| 🏁 **Load test on the live deployment** | 100 riders, **300 orders in 2 min**: 300/300 delivered, **0 double assignments, 0 riders over capacity, 0 errors** |
+| ⚡ **Assignment speed** | READY → rider accepted, p50 ~1-2 s |
+| 🔒 **Race safety** | row locks in a fixed order + conditional capacity update + unique indexes; parallel-accept tests prove exactly one winner |
+| 📍 **Location writes** | one Redis round trip per ping (Lua script: guard + GEOADD + last-seen), zero Postgres writes |
+| 💳 **Payments** | HMAC-signed webhook over raw bytes; forged / stale → 401, replayed → 409, retries idempotent |
+| 🤖 **AI support** | Gemini answers "where is my order?" / "why is it late?" only through tool calls; contradicting answers are thrown away |
+| 🧪 **Tests** | 46 integration tests against real Postgres + Redis |
+
+## 🍅 How an order flows
+
+```
+🧾 placed ──💳 signed webhook──▶ 👩‍🍳 accepted ──▶ 🛎️ READY ──queue──▶ 🔎 nearest free rider (Redis GEO)
+     ──▶ 📲 offer (30 s) ──accept──▶ 🛵 picked up ──SSE: location + ETA every 5 s──▶ 🎉 delivered
+                    └─ no answer in 30 s ─▶ next nearest rider
+```
+
+**Try it in 1 minute:** open [`/docs`](https://tomato-live-k7ou.onrender.com/docs), call `POST /api/eval/actors`,
+then follow [End-to-end with curl](#end-to-end-with-curl). Or sign in to the
+[ops map](https://tomato-live-k7ou.onrender.com/demo/ops.html) with the admin login below and run
+`BASE_URL=https://tomato-live-k7ou.onrender.com npm run simulate` to watch riders move.
+
+**Stack:** Node 22 + TypeScript, Fastify 5, PostgreSQL (Neon), Redis (Upstash), deployed on Render.
+AI support runs on Gemini (any OpenAI-compatible API; Claude also supported).
 
 ---
 
