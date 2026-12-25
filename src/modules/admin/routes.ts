@@ -1,0 +1,54 @@
+import type { FastifyInstance } from 'fastify';
+import { pool } from '../../lib/db.js';
+import { bearerSecurity, requireRole } from '../../lib/auth.js';
+import { bus } from '../../lib/bus.js';
+import { surgeFactor } from '../dispatch/service.js';
+import { delayReportFor } from '../support/tools.js';
+import type { OrderRow } from '../orders/service.js';
+
+export async function adminRoutes(app: FastifyInstance) {
+  const admin = { preHandler: requireRole('admin') };
+
+  app.get('/api/admin/stats', { ...admin, schema: { tags: ['admin'], summary: 'Live ops numbers + surge', security: bearerSecurity } }, async () => {
+    const [{ rows: byStatus }, { rows: riders }, { rows: jobs }, surge] = await Promise.all([
+      pool.query('SELECT status, count(*)::int AS n FROM orders GROUP BY status'),
+      pool.query('SELECT count(*)::int AS total, sum(active_orders)::int AS carrying FROM riders'),
+      pool.query('SELECT type, count(*)::int AS n, count(*) FILTER (WHERE dead)::int AS dead FROM jobs GROUP BY type'),
+      surgeFactor(),
+    ]);
+    return {
+      orders: Object.fromEntries(byStatus.map((r) => [r.status, r.n])),
+      riders: { ...riders[0], online: surge.online },
+      queue: jobs,
+      surge,
+      sse_subscribers: bus.subscriberCount(),
+    };
+  });
+
+  // Proves the dispatch invariants hold. Every number here must be 0.
+  app.get('/api/admin/integrity', { ...admin, schema: { tags: ['admin'], summary: 'Dispatch invariant check (all counts must be 0)', security: bearerSecurity } }, async () => {
+    const { rows } = await pool.query(`
+      SELECT
+        (SELECT count(*) FROM (SELECT order_id FROM offers WHERE status = 'ACCEPTED' GROUP BY order_id HAVING count(*) > 1) x)::int AS orders_with_multiple_accepted_offers,
+        (SELECT count(*) FROM riders WHERE active_orders > capacity)::int AS riders_over_capacity,
+        (SELECT count(*) FROM riders r WHERE r.active_orders <>
+           (SELECT count(*) FROM orders o WHERE o.rider_id = r.id AND o.status IN ('READY', 'PICKED_UP')))::int AS riders_with_wrong_load,
+        (SELECT count(*) FROM orders o WHERE o.rider_id IS NOT NULL AND NOT EXISTS
+           (SELECT 1 FROM offers f WHERE f.order_id = o.id AND f.rider_id = o.rider_id AND f.status = 'ACCEPTED'))::int AS orders_rider_without_accepted_offer
+    `);
+    const r = rows[0];
+    return { ok: Object.values(r).every((v) => v === 0), ...r };
+  });
+
+  // Ops view: every active order that is late or at risk, with a classified reason.
+  app.get('/api/admin/delays', { ...admin, schema: { tags: ['admin'], summary: 'Active late orders with classified delay reasons', security: bearerSecurity } }, async () => {
+    const { rows } = await pool.query<OrderRow>(
+      `SELECT * FROM orders WHERE status NOT IN ('DELIVERED', 'CANCELLED') ORDER BY created_at LIMIT 500`,
+    );
+    const reports = await Promise.all(rows.map(async (o) => ({ order_id: o.id, status: o.status, ...(await delayReportFor(o)) })));
+    const flagged = reports.filter((r) => r.is_late || r.reasons.length);
+    const by_reason: Record<string, number> = {};
+    for (const r of flagged) for (const x of r.reasons) by_reason[x.code] = (by_reason[x.code] ?? 0) + 1;
+    return { active_orders: rows.length, flagged: flagged.length, by_reason, orders: flagged };
+  });
+}

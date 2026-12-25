@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tomato Live · tracking demo</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    :root { font-family: system-ui, sans-serif; color: #1f2328; }
+    body { margin: 0; display: grid; grid-template-columns: 360px 1fr; height: 100vh; }
+    aside { padding: 16px; overflow: auto; border-right: 1px solid #ddd; }
+    h1 { font-size: 18px; margin: 0 0 4px; color: #d6332a; }
+    p.sub { margin: 0 0 16px; color: #666; font-size: 13px; }
+    label { display: block; font-size: 12px; color: #555; margin-top: 10px; }
+    input { width: 100%; box-sizing: border-box; padding: 8px; font: inherit; font-size: 13px; }
+    button { margin-top: 12px; padding: 8px 14px; background: #d6332a; color: #fff; border: 0; border-radius: 6px; font: inherit; cursor: pointer; }
+    .card { margin-top: 16px; padding: 12px; border: 1px solid #e3e3e3; border-radius: 8px; }
+    .status { font-size: 22px; font-weight: 600; }
+    .eta { font-size: 15px; margin-top: 4px; }
+    #log { font: 11px/1.5 ui-monospace, monospace; white-space: pre-wrap; max-height: 40vh; overflow: auto; color: #444; }
+    #map { height: 100vh; }
+  </style>
+</head>
+<body>
+  <aside>
+    <h1>Tomato Live</h1>
+    <p class="sub">Live order tracking over Server-Sent Events. API docs: <a href="/docs">/docs</a></p>
+    <label>Order id</label>
+    <input id="order" placeholder="uuid" />
+    <label>Customer JWT (from /api/auth/login or /api/eval/actors)</label>
+    <input id="token" placeholder="eyJ..." />
+    <button id="go">Track</button>
+    <div class="card">
+      <div class="status" id="status">-</div>
+      <div class="eta" id="eta"></div>
+    </div>
+    <div class="card"><div id="log"></div></div>
+  </aside>
+  <div id="map"></div>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const qs = new URLSearchParams(location.search);
+    const $ = (id) => document.getElementById(id);
+    $('order').value = qs.get('order') || '';
+    $('token').value = qs.get('token') || '';
+
+    const map = L.map('map').setView([12.9716, 77.5946], 13);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap' }).addTo(map);
+    let rider, pickup, dropoff, es;
+
+    const log = (t, d) => { $('log').textContent = `${new Date().toLocaleTimeString()} ${t} ${JSON.stringify(d)}\n` + $('log').textContent; };
+    const showEta = (eta) => { $('eta').textContent = eta ? `ETA ${Math.max(1, Math.round(eta.eta_seconds / 60))} min · ${(eta.remaining_m / 1000).toFixed(1)} km left` : ''; };
+    const moveRider = (lat, lng) => {
+      if (!rider) rider = L.circleMarker([lat, lng], { radius: 9, color: '#d6332a', fillOpacity: 0.9 }).addTo(map).bindTooltip('rider');
+      else rider.setLatLng([lat, lng]);
+    };
+
+    $('go').onclick = () => {
+      if (es) es.close();
+      const id = $('order').value.trim(), token = $('token').value.trim();
+      es = new EventSource(`/api/orders/${id}/track?token=${encodeURIComponent(token)}`);
+      es.addEventListener('snapshot', (e) => {
+        const { order, rider_location } = JSON.parse(e.data);
+        log('snapshot', { status: order.status });
+        $('status').textContent = order.status;
+        showEta(order.eta);
+        pickup?.remove(); dropoff?.remove();
+        pickup = L.marker([order.pickup.lat, order.pickup.lng]).addTo(map).bindTooltip('restaurant');
+        dropoff = L.marker([order.dropoff.lat, order.dropoff.lng]).addTo(map).bindTooltip('you');
+        map.fitBounds([[order.pickup.lat, order.pickup.lng], [order.dropoff.lat, order.dropoff.lng]], { padding: [60, 60] });
+        if (rider_location) moveRider(rider_location.lat, rider_location.lng);
+      });
+      es.addEventListener('status', (e) => {
+        const d = JSON.parse(e.data);
+        log('status', d);
+        $('status').textContent = d.status + (d.assigned ? ' · rider assigned' : '');
+        showEta(d.eta);
+      });
+      es.addEventListener('location', (e) => {
+        const d = JSON.parse(e.data);
+        log('location', { lat: d.lat.toFixed(5), lng: d.lng.toFixed(5), eta_s: d.eta?.eta_seconds });
+        moveRider(d.lat, d.lng);
+        showEta(d.eta);
+      });
+      es.onerror = () => log('stream', 'closed / reconnecting');
+    };
+    if ($('order').value && $('token').value) $('go').click();
+  </script>
+</body>
+</html>

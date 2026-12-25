@@ -1,0 +1,31 @@
+# Render Blueprint: one web service running API + dispatch worker (ROLE=all).
+# Postgres = Neon, Redis = Upstash (both free tiers); paste their URLs when Render asks.
+services:
+  - type: web
+    name: tomato-live
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: ROLE
+        value: all
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+      - key: EVAL_HOOKS_ENABLED
+        value: "true"
+      - key: SEED_DEMO
+        value: "true"
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: PG_POOL_MAX
+        value: "8"

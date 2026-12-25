@@ -1,1 +1,196 @@
-# Tomato
+# Tomato Live: order dispatch & live tracking backend
+
+Backend for a food-delivery platform doing ~50k orders/day in one city: idempotent order API,
+a queue-driven dispatch worker that offers each READY order to the nearest free rider
+(30 s to accept, then the next rider), Redis GEO rider locations with offline detection,
+Server-Sent Events tracking with a live ETA, HMAC-signed payment webhooks, and an AI support
+endpoint that answers only from real order data.
+
+- **Live:** `https://<your-app>.onrender.com` (first request after idle can take ~30 s on the free tier)
+- **API docs (OpenAPI):** `/docs` · raw spec: `/docs/json`
+- **Live tracking demo page:** `/demo/?order=<id>&token=<customer jwt>`
+- **Architecture, data model, trade-offs:** [ARCHITECTURE.md](ARCHITECTURE.md)
+
+Stack: Node 22 + TypeScript, Fastify 5, PostgreSQL (Neon), Redis (Upstash), Claude API for support.
+
+---
+
+## Run locally
+
+Requirements: Node 22+, PostgreSQL 14+, Redis 6.2+.
+
+```bash
+npm install
+createdb tomato && createdb tomato_test
+cp .env.example .env          # defaults work for a local Postgres/Redis
+npm run dev                   # http://localhost:3000/docs  (schema is created on boot)
+npm test                      # 29 integration tests against tomato_test + Redis db 1
+npm run simulate              # 100 riders + 200 orders against BASE_URL (default localhost:3000)
+```
+
+Every setting is an env var: see [.env.example](.env.example). The important ones:
+
+| Var | Purpose |
+|---|---|
+| `DATABASE_URL`, `REDIS_URL` | Postgres / Redis connection strings |
+| `JWT_SECRET` | HS256 signing key for access tokens |
+| `WEBHOOK_SECRET` | Payment webhook HMAC secret (`whsec_aiopen_r2_test` on the deployment) |
+| `EVAL_HOOKS_ENABLED` | `true` mounts `POST /api/eval/actors` |
+| `ANTHROPIC_API_KEY` | Optional. Without it, support uses the deterministic rules engine |
+| `ROLE` | `all` (API + worker, default), `api`, or `worker` |
+
+## Test logins
+
+Seeded on boot (`SEED_DEMO=true`). Password for all non-admin demo users: `Password@123`.
+
+| Role | Email | Password |
+|---|---|---|
+| admin | `admin@tomato.dev` | `Admin@123` |
+| customer | `customer@tomato.dev` | `Password@123` |
+| restaurant | `restaurant@tomato.dev` | `Password@123` |
+| rider | `rider@tomato.dev` | `Password@123` |
+
+`POST /api/auth/login {"email","password"}` returns `{token}`. Bulk test actors with tokens:
+`POST /api/eval/actors`.
+
+---
+
+## API contract
+
+All errors: `{"error": {"code": "SOME_CODE", "message": "...", "details": ...}}`.
+Auth: `Authorization: Bearer <jwt>`.
+
+| Method & path | Who | Notes |
+|---|---|---|
+| `POST /api/orders` | customer | **Requires `Idempotency-Key` header.** Body `{restaurant_id, items:[{name, price, quantity}], delivery_location?}`. 201 new, 200 replay (`Idempotent-Replayed: true`), 422 key reused with a different body |
+| `GET /api/orders/:id` | owner / restaurant / rider / admin | Order JSON (`id`, `status`, `total`, `payment_status`, `rider_id`, timestamps, live `eta`) |
+| `POST /api/orders/:id/status` | depends | `{status, reason?}`. See state machine below |
+| `GET /api/orders/:id/track` | owner / admin | **SSE** live tracking (below) |
+| `GET /api/orders/:id/timeline` | same as GET | Audit log of every event |
+| `POST /api/riders/:id/location` | that rider | `{lat, lng, speed?, heading?}`, every ~5 s. 202 |
+| `GET /api/riders/:id/offers` | that rider | `{"offers":[{"offer_id","order_id","expires_at",...}]}` |
+| `POST /api/riders/:id/offers/:offerId/accept` | that rider | 200, or 409 `OFFER_EXPIRED` / `ORDER_ALREADY_ASSIGNED` / `RIDER_AT_CAPACITY` |
+| `POST /api/riders/:id/offers/:offerId/reject` | that rider | Moves the order to the next rider right away |
+| `POST /api/payments/webhook` | provider | `X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret,"<t>.<raw body>")>` |
+| `POST /api/support/ask` | customer / admin | `{question, order_id?}` → grounded answer |
+| `POST /api/eval/actors` | test hook | `{"riders","restaurants","customers","near":{lat,lng},"rider_capacity"}` |
+| `GET /api/admin/stats` · `/integrity` · `/delays` | admin | Ops numbers, dispatch invariants, delay classification |
+| `POST /api/auth/register` · `/login`, `GET /api/auth/me` | anyone | JWT auth |
+
+### Order state machine
+
+```
+PLACED ──(payment webhook marks PAID)──> ACCEPTED ──> READY ──> PICKED_UP ──> DELIVERED
+   │                                        │           │
+   └──────────────── CANCELLED <────────────┴───────────┘
+```
+
+| Transition | Allowed for | Extra rule |
+|---|---|---|
+| PLACED → ACCEPTED | owning restaurant, admin | order must be **PAID** (409 `PAYMENT_REQUIRED`) |
+| ACCEPTED → READY | owning restaurant, admin | enqueues a dispatch job in the same transaction |
+| READY → PICKED_UP | assigned rider, admin | a rider must have accepted (409 `RIDER_NOT_ASSIGNED`) |
+| PICKED_UP → DELIVERED | assigned rider, admin | frees one unit of rider capacity |
+| → CANCELLED | customer: PLACED/ACCEPTED · restaurant/admin: PLACED/ACCEPTED/READY | never after pickup; cancels live offers, frees the rider |
+
+Anything else: **409 `ILLEGAL_TRANSITION`** with the allowed next states in `details`.
+
+### Live tracking (SSE)
+
+```bash
+curl -N "https://<host>/api/orders/<id>/track?token=<customer jwt>"
+# or: curl -N -H "Authorization: Bearer <jwt>" https://<host>/api/orders/<id>/track
+```
+
+`?token=` exists because browser `EventSource` cannot set headers. Events:
+
+| event | when | data |
+|---|---|---|
+| `snapshot` | on connect | `{order (with eta), rider_location}` |
+| `status` | status change, payment, rider assigned | `{order_id, status, rider_id, assigned?, eta}` |
+| `location` | every rider ping while the order is active | `{order_id, status, lat, lng, heading, speed, eta, at}` |
+| `: ping` (comment) | every 15 s | keeps proxies from closing the stream |
+
+`eta` = `{eta_seconds, eta_at, remaining_m, basis}`. The stream closes after DELIVERED/CANCELLED.
+
+### End-to-end with curl
+
+```bash
+H=https://<host>
+A=$(curl -s -XPOST $H/api/eval/actors -H 'content-type: application/json' \
+  -d '{"riders":3,"restaurants":1,"customers":1,"near":{"lat":12.97,"lng":77.59},"rider_capacity":2}')
+# take customers[0].token, restaurants[0].{id,token}, riders[i].{id,token} from $A
+curl -XPOST $H/api/orders -H "authorization: Bearer $CUST" -H 'Idempotency-Key: k1' \
+  -H 'content-type: application/json' -d "{\"restaurant_id\":\"$REST\",\"items\":[{\"name\":\"Biryani\",\"price\":250,\"quantity\":2}]}"
+# pay (sign the exact bytes you send)
+BODY='{"id":"evt_1","type":"payment.succeeded","data":{"order_id":"'$ORDER'","amount":500}}'
+T=$(date +%s); SIG=$(printf '%s' "$T.$BODY" | openssl dgst -sha256 -hmac whsec_aiopen_r2_test | sed 's/^.* //')
+curl -XPOST $H/api/payments/webhook -H "X-Signature: t=$T,v1=$SIG" -H 'content-type: application/json' -d "$BODY"
+curl -XPOST $H/api/orders/$ORDER/status -H "authorization: Bearer $REST_TOKEN" -H 'content-type: application/json' -d '{"status":"ACCEPTED"}'
+curl -XPOST $H/api/orders/$ORDER/status -H "authorization: Bearer $REST_TOKEN" -H 'content-type: application/json' -d '{"status":"READY"}'
+curl $H/api/riders/$RIDER/offers -H "authorization: Bearer $RIDER_TOKEN"     # the nearest rider has the offer
+curl -XPOST $H/api/riders/$RIDER/offers/$OFFER/accept -H "authorization: Bearer $RIDER_TOKEN"
+```
+
+---
+
+## Feature status
+
+| # | Requirement | Status | Where |
+|---|---|---|---|
+| M1 | JWT auth, 4 roles, validation, one error format | ✅ | `src/lib/auth.ts`, `src/lib/errors.ts`, JSON schemas on every route |
+| M2 | State machine + idempotent creation | ✅ | `src/modules/orders/stateMachine.ts`, `service.ts` (unique `(customer_id, idempotency_key)`) |
+| M3 | Redis GEO locations, 60 s offline | ✅ | `src/modules/riders/locationStore.ts` |
+| M4 | Queue-driven dispatch, 30 s offers, race-safe | ✅ | `src/modules/dispatch/*`, `src/modules/queue/jobs.ts` |
+| M5 | SSE tracking with live ETA | ✅ | `src/modules/tracking/*`, `src/lib/geo.ts` |
+| M6 | Signed, idempotent payment webhook gating acceptance | ✅ | `src/modules/payments/*` |
+| M7 | AI support via tool calls + delay classification | ✅ | `src/modules/support/*`, `GET /api/admin/delays` |
+| G1 | Integration tests for dispatch races | ✅ | `test/dispatch.test.ts` (29 tests total) |
+| G2 | Simulator: 200 orders, 100 moving riders | ✅ | `scripts/simulate.ts` |
+| Bonus | Batching 2 orders on one route | ✅ | rider already carrying an order from the same restaurant going the same way is preferred |
+| Bonus | Surge-aware assignment | ✅ | waiting orders / online riders > 1.5 widens the search radius; shown in `/api/admin/stats` |
+| Bonus | Rate limiting | ✅ | per user (JWT subject) or IP; stricter on login and support |
+
+**Measured locally** (`npm run simulate`, 100 riders, 200 orders): 200/200 delivered, 0 double
+assignments, 0 riders over capacity, 0 5xx, READY→accepted p50 0.7 s / p95 4.2 s.
+
+## Tests
+
+`npm test` runs 29 tests against real Postgres and Redis:
+
+- concurrent dispatch of one order → exactly one offer
+- 15 parallel accepts of one offer → exactly one 200
+- capacity-2 rider accepting 5 offers in parallel → exactly 2 succeed
+- parallel dispatch never gives a capacity-2 rider more than 2 live offers
+- late accept → 409 `OFFER_EXPIRED`, order moves to a different rider
+- end to end: 20 riders race for 60 orders with the real worker → invariants hold
+- idempotency: 20 concurrent creates with one key → one order
+- webhook: forged / tampered / stale rejected; 8 concurrent deliveries processed once
+- full state-machine edge table; cancellation rules
+- support: grounded answers, ungrounded LLM answer discarded, API failure fallback (Claude mocked)
+
+## Deploy (Render + Neon + Upstash, all free)
+
+1. **Neon**: create a project and copy the *pooled* connection string (`...-pooler...?sslmode=require`).
+2. **Upstash**: create a Redis database and copy the `rediss://default:...@...:6379` URL.
+3. **Render**: New → Blueprint → this repo (uses `render.yaml`). Fill in `DATABASE_URL`,
+   `REDIS_URL` and optionally `ANTHROPIC_API_KEY`. `WEBHOOK_SECRET` and `EVAL_HOOKS_ENABLED` are preset.
+4. Keep it warm: free Render services sleep after 15 min. Point a free uptime pinger
+   (cron-job.org / UptimeRobot) at `GET /health` every 10 min. `/health` touches no database,
+   and the worker pauses polling after 5 min with no API traffic, so Neon and Upstash stay within free limits.
+5. Check: `GET /health/deep` → `{"ok":true,"postgres":true,"redis":true}`, then
+   `BASE_URL=https://<host> npm run simulate`.
+
+## AI usage log
+
+Built with Claude Code (Anthropic) as a pair programmer. I wrote the requirements, picked the stack,
+reviewed every file, ran every test and the simulator myself, and can explain each line.
+
+| Area | How AI was used | What I checked / changed |
+|---|---|---|
+| Architecture | Discussed options: Postgres queue vs BullMQ, Redis GEO vs PostGIS, SSE vs WebSocket | Chose Postgres queue for transactional enqueue (outbox), Redis GEO for write volume, SSE for one-way tracking |
+| Scaffolding | Generated module skeletons, schema, route schemas | Read through every query; added the DB constraints as a last line of defence |
+| Dispatch concurrency | Drafted the lock ordering and conditional updates | The simulator showed 11 `RIDER_AT_CAPACITY` conflicts. Root cause: a pending-offer subquery inside `SELECT ... FOR UPDATE` used a pre-lock snapshot (READ COMMITTED). Split into lock-then-count, and added a regression test that fails on the old code |
+| Tests | Generated race tests and the simulator | Made sure each test fails when the protection is removed |
+| AI support | Tool-use loop with the Claude API, mocked in tests | Added the grounding rule (answer discarded unless the status tool ran for that order) and the rules-engine fallback |
+| Docs | Drafted README / ARCHITECTURE | Edited for accuracy against the code |
