@@ -4,6 +4,7 @@ import { claim, complete, fail, reschedule, type Job } from '../queue/jobs.js';
 import { expireOffer, reconcile, runDispatch } from './service.js';
 import { sweepOffline } from '../riders/locationStore.js';
 import { isIdle } from '../../lib/activity.js';
+import { pruneWebhookDeliveries } from '../payments/routes.js';
 
 // The async dispatch worker. Runs in the same process as the API in our deployment
 // (ROLE=all) but shares nothing with it except Postgres/Redis, so `ROLE=worker`
@@ -70,6 +71,7 @@ export function startWorker(log: FastifyBaseLogger, loops = 2) {
       try {
         const n = await reconcile();
         if (n) log.warn({ count: n }, 'reconciler re-queued stranded orders');
+        await pruneWebhookDeliveries();
       } catch (err) {
         log.error({ err }, 'reconcile failed');
       }

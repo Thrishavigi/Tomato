@@ -9,7 +9,7 @@ export const SECRET = 'whsec_aiopen_r2_test';
 
 export async function setup(): Promise<FastifyInstance> {
   await migrate();
-  await pool.query('TRUNCATE users, orders, offers, jobs, payment_events, order_events CASCADE');
+  await pool.query('TRUNCATE users, orders, offers, jobs, payment_events, webhook_deliveries, order_events CASCADE');
   await redis.flushdb();
   const app = await buildApp({ logger: false });
   await app.ready();

@@ -116,6 +116,15 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_dedupe_idx ON jobs (dedupe_key) WHERE dedupe_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS jobs_due_idx ON jobs (run_at) WHERE NOT dead;
 
+-- Every signature we have accepted. A byte-identical resend (same t + v1) is a replay attack
+-- and gets 409. Rows older than the timestamp tolerance can be pruned: such a signature would
+-- be rejected as stale anyway, so the table stays small.
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  signature   text PRIMARY KEY,
+  event_id    text NOT NULL,
+  received_at timestamptz NOT NULL DEFAULT now()
+);
+
 -- Payment webhook events, keyed by provider event id: makes processing idempotent.
 CREATE TABLE IF NOT EXISTS payment_events (
   event_id    text PRIMARY KEY,
