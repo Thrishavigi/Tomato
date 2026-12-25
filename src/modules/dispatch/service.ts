@@ -25,20 +25,61 @@ interface Candidate {
   batched: boolean;
 }
 
-/** Surge = orders waiting for a rider per online rider. High surge widens the search radius. */
-export async function surgeFactor(): Promise<{ waiting: number; online: number; factor: number }> {
-  const [{ rows }, online] = await Promise.all([
-    pool.query(`SELECT count(*)::int AS n FROM orders WHERE status = 'READY' AND rider_id IS NULL`),
-    onlineCount(),
-  ]);
-  const waiting = rows[0].n;
-  return { waiting, online, factor: Math.round((waiting / Math.max(1, online)) * 100) / 100 };
+export interface Surge {
+  scope: 'zone' | 'city';
+  radius_m?: number;
+  waiting: number;
+  online: number;
+  factor: number;
+  surging: boolean;
+}
+
+/**
+ * Surge = orders waiting for a rider per online rider.
+ * With a point it is measured in a zone around it (SURGE_ZONE_M), so a backlog in one part of the
+ * city does not widen searches everywhere else; without one it is city-wide (ops overview).
+ */
+export async function surgeFactor(at?: { lat: number; lng: number }): Promise<Surge> {
+  let waiting: number;
+  let online: number;
+  if (at) {
+    const r = config.surgeZoneM;
+    const dLat = r / 111320;
+    const dLng = r / (111320 * Math.cos((at.lat * Math.PI) / 180));
+    const [{ rows }, riders] = await Promise.all([
+      pool.query(
+        `SELECT count(*)::int AS n FROM orders
+          WHERE status = 'READY' AND rider_id IS NULL
+            AND pickup_lat BETWEEN $1 AND $2 AND pickup_lng BETWEEN $3 AND $4`,
+        [at.lat - dLat, at.lat + dLat, at.lng - dLng, at.lng + dLng],
+      ),
+      nearbyOnlineRiders(at.lat, at.lng, r, 1000),
+    ]);
+    waiting = rows[0].n;
+    online = riders.length;
+  } else {
+    const [{ rows }, n] = await Promise.all([
+      pool.query(`SELECT count(*)::int AS n FROM orders WHERE status = 'READY' AND rider_id IS NULL`),
+      onlineCount(),
+    ]);
+    waiting = rows[0].n;
+    online = n;
+  }
+  const factor = Math.round((waiting / Math.max(1, online)) * 100) / 100;
+  return {
+    scope: at ? 'zone' : 'city',
+    ...(at ? { radius_m: config.surgeZoneM } : {}),
+    waiting,
+    online,
+    factor,
+    surging: factor > config.surgeThreshold,
+  };
 }
 
 async function findCandidates(order: OrderRow): Promise<Candidate[]> {
-  const { factor } = await surgeFactor();
+  const surge = await surgeFactor({ lat: order.pickup_lat, lng: order.pickup_lng });
   const radii = [...config.dispatchRadiiM];
-  if (factor > 1.5) radii.push(Math.max(...radii) * 1.5); // surge: look further before giving up
+  if (surge.surging) radii.push(Math.max(...radii) * 1.5); // surge: look further before giving up
 
   for (const radius of radii) {
     const nearby = await nearbyOnlineRiders(order.pickup_lat, order.pickup_lng, radius);

@@ -40,6 +40,9 @@ export const config = {
   workerPollMs: num('WORKER_POLL_MS', 250),
   sweepIntervalMs: num('SWEEP_INTERVAL_MS', 10000),
   batchingEnabled: bool('BATCHING_ENABLED', true),
+  // Surge is measured per zone: waiting orders vs online riders within this distance of the pickup.
+  surgeZoneM: num('SURGE_ZONE_M', 5000),
+  surgeThreshold: num('SURGE_THRESHOLD', 1.5),
   idlePauseMs: num('IDLE_PAUSE_MS', 5 * 60 * 1000),
 
   // ETA model
