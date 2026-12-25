@@ -11,7 +11,7 @@ flowchart LR
   D[Rider app] -->|ping every 5 s / poll offers / accept| API
   P[Payment provider] -->|signed webhook| API
 
-  subgraph Node process  ROLE=all
+  subgraph APP["Node process (ROLE=all)"]
     API[Fastify API<br/>auth · validation · /docs]
     BUS[(in-process<br/>event bus)]
     W[Dispatch worker<br/>N loops, SKIP LOCKED]
@@ -25,7 +25,7 @@ flowchart LR
   W -- GEOSEARCH nearest --> RD
   SW --> RD
   API --> BUS -->|status / location / eta| C
-  AI -->|messages + tools| CL[Claude API]
+  AI -->|messages + tools| CL["LLM API<br/>Gemini (live) or Claude"]
   AI --> PG
 ```
 
@@ -92,7 +92,7 @@ sequenceDiagram
   Rest->>API: POST status READY
   API->>PG: BEGIN · lock order · status=READY · INSERT job(dispatch) · COMMIT
   W->>PG: claim job (SKIP LOCKED)
-  W->>RD: GEOSEARCH 3 km → 6 km → 10 km (+15 km on surge), filter by last-seen
+  W->>RD: GEOSEARCH 3 km → 6 km → 10 km (+15 km when the pickup's zone is surging), filter by last-seen
   W->>PG: riders' capacity + pending offers, skip riders who declined this order
   W->>PG: BEGIN · lock order · lock rider · recount · INSERT offer(expires +30 s) · INSERT job(offer_timeout) · COMMIT
   Rider->>API: GET offers → POST accept
@@ -234,6 +234,8 @@ riders / raise surge in this zone"), and every flagged order with its reasons, w
 | Locations only in Redis | Write volume; Postgres stays small | Redis restart loses positions (riders re-appear on next ping within 5 s); no location history |
 | In-process event bus | Single instance deploy, zero infra | Needs Redis pub/sub for multiple API instances (interface already isolated) |
 | Straight-line × 1.3 ETA | No external routing API, deterministic | Use a routing engine (OSRM) plus historical speed by time of day |
+| Surge measured per 5 km zone around the pickup (bounding-box count + GEOSEARCH) | A backlog in one area shouldn't send riders across the city | A count query per dispatch; at scale keep per-geohash counters in Redis |
+| In-memory rate-limit counters | No extra Redis call per request (Upstash free tier) | With several API instances each has its own counters; use the Redis store of `@fastify/rate-limit` |
 | Riders poll for offers | Matches the required contract; simple | Push offers over SSE/WebSocket/FCM to cut latency |
 | Free-tier hosting with idle pause | Must stay up until 31 Jan at zero cost | Cold start after idle; for production: always-on instances, separate worker processes |
 

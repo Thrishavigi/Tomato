@@ -185,3 +185,94 @@ describe('support', () => {
     expect(denied.statusCode).toBe(403);
   });
 });
+
+describe('surge-aware assignment (per zone)', () => {
+  const off = (p: { lat: number; lng: number }, northM: number) => ({ lat: p.lat + northM / 111320, lng: p.lng });
+  const ping = (r: { id: string; token: string }, p: { lat: number; lng: number }) =>
+    app.inject({ method: 'POST', url: `/api/riders/${r.id}/location`, headers: auth(r.token), payload: p });
+  const pickupOf = async (orderId: string, token: string) =>
+    (await app.inject({ method: 'GET', url: `/api/orders/${orderId}`, headers: auth(token) })).json().pickup as { lat: number; lng: number };
+  const offerCount = async (riderId: string) =>
+    (await pool.query(`SELECT count(*)::int n FROM offers WHERE rider_id = $1`, [riderId])).rows[0].n as number;
+
+  it('a backlog widens the search only in its own zone', async () => {
+    const { surgeFactor } = await import('../src/modules/dispatch/service.js');
+    const a = await actors(app, 1, 1, 3);
+    const first = await readyOrder(app, a, 0);
+    const pickup = await pickupOf(first, a.customers[0].token);
+    const rider = a.riders[0];
+
+    // Only rider is 12 km away: beyond the normal 10 km max radius. One waiting order = no surge.
+    await ping(rider, off(pickup, 12000));
+    expect((await surgeFactor(pickup)).surging).toBe(false);
+    await runDispatch(first);
+    expect(await offerCount(rider.id)).toBe(0);
+
+    // Backlog builds up in this zone -> surge -> the search reaches the 12 km rider.
+    await readyOrder(app, a, 1);
+    await readyOrder(app, a, 2);
+    const zone = await surgeFactor(pickup);
+    expect(zone).toMatchObject({ scope: 'zone', waiting: 3, online: 0, surging: true });
+    await runDispatch(first);
+    expect(await offerCount(rider.id)).toBe(1);
+
+    // A zone 50 km away is unaffected by this backlog.
+    const elsewhere = await surgeFactor(off(pickup, 50000));
+    expect(elsewhere).toMatchObject({ waiting: 0, surging: false });
+
+    // Ops can see the zone's number next to the city-wide one.
+    const { signToken } = await import('../src/lib/auth.js');
+    const adminToken = signToken({ id: crypto.randomUUID(), role: 'admin' });
+    const stats = await app.inject({ method: 'GET', url: `/api/admin/stats?lat=${pickup.lat}&lng=${pickup.lng}`, headers: auth(adminToken) });
+    expect(stats.statusCode).toBe(200);
+    expect(stats.json().zone_surge).toMatchObject({ scope: 'zone', radius_m: 5000, waiting: 3, surging: true });
+    expect(stats.json().surge).toMatchObject({ scope: 'city' });
+  });
+});
+
+describe('rate limiting', () => {
+  it('support/ask allows 20 calls a minute per user, then 429 in the standard error format', async () => {
+    const a = await actors(app, 0, 1, 2);
+    const askAs = (token: string) =>
+      app.inject({ method: 'POST', url: '/api/support/ask', headers: auth(token), payload: { question: 'where is my order?' } });
+    const codes = await Promise.all(Array.from({ length: 22 }, () => askAs(a.customers[0].token)));
+    expect(codes.filter((r) => r.statusCode === 200)).toHaveLength(20);
+    const limited = codes.find((r) => r.statusCode === 429)!;
+    expect(limited.json().error.code).toBe('RATE_LIMITED');
+    // The limit is per user (JWT subject), not global.
+    expect((await askAs(a.customers[1].token)).statusCode).toBe(200);
+  });
+});
+
+describe('batching', () => {
+  it('a second order from the same restaurant going the same way goes to the rider already carrying one', async () => {
+    const a = await actors(app, 2, 1, 2, 2);
+    const [near, carrier] = a.riders;
+    const off = (p: { lat: number; lng: number }, northM: number, eastM = 0) => ({
+      lat: p.lat + northM / 111320,
+      lng: p.lng + eastM / (111320 * Math.cos((p.lat * Math.PI) / 180)),
+    });
+    const ping = (r: { id: string; token: string }, p: { lat: number; lng: number }) =>
+      app.inject({ method: 'POST', url: `/api/riders/${r.id}/location`, headers: auth(r.token), payload: p });
+
+    // Order 1: only the carrier is online, so it gets it and accepts.
+    const o1 = await readyOrder(app, a, 0);
+    const pickup = (await app.inject({ method: 'GET', url: `/api/orders/${o1}`, headers: auth(a.customers[0].token) })).json().pickup;
+    await ping(carrier, off(pickup, 50));
+    await runDispatch(o1);
+    const [f1] = await offersOf(carrier.id, carrier.token);
+    expect((await accept(carrier.id, carrier.token, f1.offer_id)).statusCode).toBe(200);
+
+    // Order 2 from the same restaurant: the other rider is now much nearer (20 m vs 900 m)...
+    await ping(near, off(pickup, 20));
+    await ping(carrier, off(pickup, 900));
+    const o2 = await readyOrder(app, a, 0); // same customer = same drop-off direction
+    await runDispatch(o2);
+
+    // ...but the carrier gets it, flagged as batched.
+    expect(await offersOf(near.id, near.token)).toHaveLength(0);
+    const { rows } = await pool.query('SELECT rider_id, batched FROM offers WHERE order_id = $1', [o2]);
+    expect(rows).toEqual([{ rider_id: carrier.id, batched: true }]);
+    expect(await invariants()).toEqual({ double_assigned: 0, over_capacity: 0, wrong_load: 0 });
+  });
+});

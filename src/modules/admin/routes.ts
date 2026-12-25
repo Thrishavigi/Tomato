@@ -21,7 +21,20 @@ const ACTION: Record<string, string> = {
 export async function adminRoutes(app: FastifyInstance) {
   const admin = { preHandler: requireRole('admin') };
 
-  app.get('/api/admin/stats', { ...admin, schema: { tags: ['admin'], summary: 'Live ops numbers + surge', security: bearerSecurity } }, async () => {
+  app.get<{ Querystring: { lat?: number; lng?: number } }>('/api/admin/stats', {
+    ...admin,
+    schema: {
+      tags: ['admin'],
+      summary: 'Live ops numbers + surge',
+      description: 'Pass lat & lng to also get the surge of the zone around that point (the value dispatch uses).',
+      security: bearerSecurity,
+      querystring: {
+        type: 'object',
+        properties: { lat: { type: 'number', minimum: -90, maximum: 90 }, lng: { type: 'number', minimum: -180, maximum: 180 } },
+      },
+    },
+  }, async (req) => {
+    const { lat, lng } = req.query;
     const [{ rows: byStatus }, { rows: riders }, { rows: jobs }, surge] = await Promise.all([
       pool.query('SELECT status, count(*)::int AS n FROM orders GROUP BY status'),
       pool.query('SELECT count(*)::int AS total, sum(active_orders)::int AS carrying FROM riders'),
@@ -33,6 +46,7 @@ export async function adminRoutes(app: FastifyInstance) {
       riders: { ...riders[0], online: surge.online },
       queue: jobs,
       surge,
+      ...(lat !== undefined && lng !== undefined ? { zone_surge: await surgeFactor({ lat, lng }) } : {}),
       sse_subscribers: bus.subscriberCount(),
     };
   });
