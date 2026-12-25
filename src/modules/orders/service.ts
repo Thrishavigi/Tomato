@@ -3,9 +3,10 @@ import { pool, tx, type Db } from '../../lib/db.js';
 import type { AuthUser } from '../../lib/auth.js';
 import { AppError, forbidden, notFound } from '../../lib/errors.js';
 import { computeEta, haversineM, randomNear } from '../../lib/geo.js';
-import { bus } from '../../lib/bus.js';
+import { bus, riderChannel } from '../../lib/bus.js';
 import { config } from '../../config.js';
 import { enqueue } from '../queue/jobs.js';
+import { deliveryFeeAt } from '../dispatch/surge.js';
 import { getLocation, removeActiveOrder } from '../riders/locationStore.js';
 import { assertTransition, TIMESTAMP_COLUMN, type OrderStatus } from './stateMachine.js';
 
@@ -18,6 +19,8 @@ export interface OrderRow {
   payment_status: 'PENDING' | 'PAID';
   items: Array<{ name: string; price: number; quantity: number }>;
   total: number;
+  delivery_fee: number;
+  surge_multiplier: number;
   pickup_lat: number;
   pickup_lng: number;
   dropoff_lat: number;
@@ -62,6 +65,10 @@ export function serializeOrder(o: OrderRow, eta?: unknown) {
     id: o.id,
     status: o.status,
     total: o.total,
+    // Surge pricing: fee is fixed when the order is placed. The payment may be for `total` or `amount_payable`.
+    delivery_fee: o.delivery_fee,
+    surge_multiplier: o.surge_multiplier,
+    amount_payable: Math.round((Number(o.total) + Number(o.delivery_fee)) * 100) / 100,
     payment_status: o.payment_status,
     customer_id: o.customer_id,
     restaurant_id: o.restaurant_id,
@@ -137,21 +144,22 @@ export async function createOrder(user: AuthUser, input: CreateOrderInput, idemp
 
   const travelMin = (haversineM(restaurant, dropoff) * config.roadFactor) / config.defaultSpeedMps / 60;
   const promisedMin = Math.ceil(restaurant.avg_prep_minutes + travelMin + 10);
+  const pricing = await deliveryFeeAt({ lat: restaurant.lat, lng: restaurant.lng });
 
   return tx(async (c) => {
     // ON CONFLICT DO NOTHING + unique(customer_id, idempotency_key): two concurrent requests with
     // the same key serialise on the unique index; exactly one insert wins.
     const ins = await c.query<OrderRow>(
       `INSERT INTO orders (customer_id, restaurant_id, items, total, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng,
-                           prep_minutes, idempotency_key, request_hash, promised_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now() + ($12::int * interval '1 minute'))
+                           prep_minutes, idempotency_key, request_hash, promised_at, delivery_fee, surge_multiplier)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now() + ($12::int * interval '1 minute'), $13, $14)
        ON CONFLICT (customer_id, idempotency_key) DO NOTHING
        RETURNING *`,
       [user.id, restaurant.id, JSON.stringify(items), total, restaurant.lat, restaurant.lng, dropoff.lat, dropoff.lng,
-        restaurant.avg_prep_minutes, idempotencyKey, requestHash, promisedMin],
+        restaurant.avg_prep_minutes, idempotencyKey, requestHash, promisedMin, pricing.fee, pricing.multiplier],
     );
     if (ins.rows[0]) {
-      await addEvent(c, ins.rows[0].id, 'CREATED', { total });
+      await addEvent(c, ins.rows[0].id, 'CREATED', { total, delivery_fee: pricing.fee, surge_multiplier: pricing.multiplier, surge_factor: pricing.surge.factor });
       return { order: ins.rows[0], created: true };
     }
     const { rows } = await c.query<OrderRow>('SELECT * FROM orders WHERE customer_id = $1 AND idempotency_key = $2', [
@@ -219,8 +227,12 @@ export async function transition(user: AuthUser, orderId: string, to: OrderStatu
     assertTransition(order, to, user);
 
     const freesRider = order.rider_id && (to === 'DELIVERED' || to === 'CANCELLED');
+    let cancelledOffers: Array<{ id: string; rider_id: string }> = [];
     if (to === 'CANCELLED') {
-      await c.query(`UPDATE offers SET status = 'CANCELLED', responded_at = now() WHERE order_id = $1 AND status = 'PENDING'`, [orderId]);
+      ({ rows: cancelledOffers } = await c.query(
+        `UPDATE offers SET status = 'CANCELLED', responded_at = now() WHERE order_id = $1 AND status = 'PENDING' RETURNING id, rider_id`,
+        [orderId],
+      ));
     }
     if (freesRider) {
       // Order lock is held first, rider lock second: the same order as accept/dispatch, so no deadlocks.
@@ -240,8 +252,11 @@ export async function transition(user: AuthUser, orderId: string, to: OrderStatu
       await enqueue(c, 'dispatch', { order_id: orderId }, { dedupeKey: `dispatch:${orderId}` });
     }
     await addEvent(c, orderId, 'STATUS_CHANGED', { from: order.status, to, by: user.role, reason: reason ?? null });
-    return { order: up[0], freedRider: freesRider ? order.rider_id : null };
+    return { order: up[0], freedRider: freesRider ? order.rider_id : null, cancelledOffers };
   });
+  for (const f of updated.cancelledOffers) {
+    bus.publish(riderChannel(f.rider_id), { type: 'offer_closed', data: { offer_id: f.id, order_id: orderId, reason: 'order_cancelled' } });
+  }
 
   if (updated.freedRider) await removeActiveOrder(updated.freedRider, orderId);
   const eta = await etaFor(updated.order);

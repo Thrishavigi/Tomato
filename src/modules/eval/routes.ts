@@ -76,7 +76,8 @@ export async function evalRoutes(app: FastifyInstance) {
         }
       });
       // Initial ping so riders are dispatchable straight away (they go offline after 60 s of silence).
-      await Promise.all(riders.map((r) => recordPing(r.id, r.loc)));
+      // Initial placement is not a rider ping, so it does not count against the ping guard.
+      await Promise.all(riders.map((r) => recordPing(r.id, r.loc, { guard: false })));
 
       return reply.status(201).send({
         riders: riders.map((r) => ({ id: r.id, token: signToken({ id: r.id, role: 'rider' }), capacity })),
