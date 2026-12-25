@@ -181,9 +181,15 @@ plausible (1.5-25 m/s), else 20 km/h.
 
 - Verified over the **raw body bytes** (an encapsulated content-type parser keeps them), HMAC-SHA256,
   compared with `crypto.timingSafeEqual`.
-- **Replay protection:** timestamp must be within ±300 s (401 `STALE_TIMESTAMP`), and the event id is
-  the primary key of `payment_events`. A re-delivered event returns 200 `{duplicate:true}` with no side
-  effects, so providers stop retrying. Concurrent duplicates serialize on the PK.
+- **Replay protection, two layers.** (1) The timestamp must be within ±300 s, else 401 `STALE_TIMESTAMP`.
+  (2) Every accepted signature is stored in `webhook_deliveries` (PK = `t:v1`). A byte-identical resend
+  inside the window is a replay and gets 409 `WEBHOOK_REPLAYED`. Rows older than the window are pruned,
+  because such a signature would fail the timestamp check anyway, so the table stays small.
+- **Idempotency.** A real provider retry re-signs with a fresh timestamp, so it passes the replay check.
+  The event id is the primary key of `payment_events`, so a retry returns 200 `{duplicate:true}` with no
+  side effects and the provider stops retrying. Concurrent deliveries serialize on both primary keys.
+- A delivery that fails (unknown order, amount mismatch) rolls back entirely, including its signature
+  row, so a corrected retry is not mistaken for a replay.
 - `amount` must match the order total (rupees or paise); otherwise 422, and nothing is recorded.
 - Payment only sets `payment_status = PAID`; `PLACED → ACCEPTED` is refused until then.
   A payment for a cancelled order is recorded as `order_cancelled_refund_due`.
@@ -195,16 +201,25 @@ refusal fallback) with tools `list_my_orders`, `get_order_status`, `get_rider_lo
 `get_order_timeline` and `classify_delay`. Every tool is scoped to the asking user (it goes through
 the same `getOrderForUser` access check as the REST API).
 
-Grounding guarantees:
-- The response's `status` field comes from the database, never from model text.
-- An LLM answer is used only if the model called `get_order_status` or `classify_delay` for that
-  order in this conversation. Otherwise the deterministic rules engine answers from the same data.
-- No API key, an API error or a refusal also fall back to the rules engine (`source: "rules"`).
+Both paths answer **through tool calls**:
+- **LLM path** (`source: "llm"`): Claude chooses which tools to call and writes the answer.
+- **Planner path** (`source: "rules"`): used when there's no API key, on an API error or refusal, or when an
+  answer fails a grounding check. It runs a fixed plan through the same tools (`list_my_orders` →
+  `get_order_status` → `get_rider_location` → `classify_delay`) and composes the answer only from their outputs.
+- Every response includes `tool_calls` (name, input, output) and, on fallback, `fallback_reason`.
+
+"Never invent a status", enforced three ways:
+1. The response's `status` field is read from the database, never from model text.
+2. An LLM answer is used only if the model called `get_order_status` or `classify_delay` for that order.
+3. A **contradiction guard** re-reads the order and discards an LLM answer that claims a state the order
+   isn't in (for example "has been delivered" while it is READY), then the planner answers instead.
+   Future-tense phrasing ("will be delivered in 12 min") is allowed.
 
 Delay classification (`support/delay.ts`) is deterministic: PAYMENT_PENDING, RESTAURANT_ACCEPT_DELAY,
 KITCHEN_PREP_DELAY, NO_RIDER_AVAILABLE, RIDERS_DECLINING, RIDER_PICKUP_DELAY, RIDER_SIGNAL_LOST,
-IN_TRANSIT_DELAY. Lateness compares (now + ETA) with `promised_at`. Ops get it per order and
-aggregated at `GET /api/admin/delays`.
+IN_TRANSIT_DELAY. Lateness compares (now + ETA) with `promised_at`. `GET /api/admin/delays` gives ops a
+one-line summary, counts by reason with a suggested action for each (e.g. NO_RIDER_AVAILABLE → "add
+riders / raise surge in this zone"), and every flagged order with its reasons, worst first.
 
 ## Trade-offs
 
