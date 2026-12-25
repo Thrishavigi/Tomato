@@ -6,34 +6,49 @@
   <title>Tomato Live · ops map</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <style>
-    :root { font-family: system-ui, sans-serif; color: #1f2328; }
-    body { margin: 0; display: grid; grid-template-columns: 340px 1fr; height: 100vh; }
-    aside { padding: 16px; overflow: auto; border-right: 1px solid #ddd; }
-    h1 { font-size: 18px; margin: 0 0 4px; color: #d6332a; }
-    h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: #666; margin: 18px 0 6px; }
-    p.sub { margin: 0 0 12px; color: #666; font-size: 13px; }
-    label { display: block; font-size: 12px; color: #555; margin-top: 8px; }
-    input { width: 100%; box-sizing: border-box; padding: 7px; font: inherit; font-size: 13px; }
-    button { margin-top: 10px; padding: 7px 12px; background: #d6332a; color: #fff; border: 0; border-radius: 6px; font: inherit; font-size: 13px; cursor: pointer; }
-    button.ghost { background: #fff; color: #d6332a; border: 1px solid #d6332a; }
-    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-    .tile { border: 1px solid #e3e3e3; border-radius: 8px; padding: 8px 10px; }
-    .tile .v { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
-    .tile .k { font-size: 12px; color: #666; }
-    .surge.on { border-color: #d6332a; background: #fff3f2; }
-    .legend span { display: inline-flex; align-items: center; gap: 4px; margin-right: 10px; font-size: 12px; color: #444; }
-    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
-    #summary { font-size: 13px; line-height: 1.45; }
-    #reasons { font-size: 12px; margin: 6px 0 0; padding-left: 18px; color: #444; }
+    :root { --tomato: #e23744; --ink: #1c1c1c; --muted: #6b6b6b; --line: #ececec; font-family: ui-rounded, system-ui, -apple-system, 'Segoe UI', sans-serif; color: var(--ink); }
+    * { box-sizing: border-box; }
+    body { margin: 0; display: grid; grid-template-columns: 370px 1fr; height: 100vh; }
+    aside { overflow: auto; border-right: 1px solid var(--line); display: flex; flex-direction: column; }
+    header { padding: 20px 20px 16px; background: linear-gradient(135deg, #2b2d42 0%, #3d2c5c 55%, var(--tomato) 140%); color: #fff; }
+    header h1 { margin: 0; font-size: 21px; }
+    header p { margin: 4px 0 0; opacity: .85; font-size: 13px; }
+    header a { color: #ffd1d5; }
+    .body { padding: 16px 20px; }
+    h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 20px 0 8px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-top: 8px; }
+    input { width: 100%; padding: 9px 10px; font: inherit; font-size: 13px; border: 1px solid #ddd; border-radius: 10px; }
+    button { margin-top: 10px; padding: 8px 14px; background: var(--tomato); color: #fff; border: 0; border-radius: 10px; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+    button.ghost { background: #fff; color: var(--tomato); border: 1px solid #f3b6bb; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .tile { border-radius: 14px; padding: 12px 14px; color: #fff; box-shadow: 0 2px 6px rgba(0,0,0,.08); }
+    .tile .v { font-size: 28px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.1; }
+    .tile .k { font-size: 12px; opacity: .92; margin-top: 2px; }
+    .t1 { background: linear-gradient(135deg, #22c55e, #15803d); }
+    .t2 { background: linear-gradient(135deg, #f59e0b, #d97706); }
+    .t3 { background: linear-gradient(135deg, #3b82f6, #1d4ed8); }
+    .t4 { background: linear-gradient(135deg, #f43f5e, #be123c); }
+    .surge { grid-column: span 2; background: linear-gradient(135deg, #6366f1, #7c3aed); }
+    .surge.on { background: linear-gradient(135deg, #ff7a18, #e23744); animation: pulse 1.6s ease-in-out infinite; }
+    @keyframes pulse { 50% { box-shadow: 0 0 0 6px rgba(226,55,68,.18); } }
+    .legend { display: flex; flex-wrap: wrap; gap: 6px 12px; }
+    .legend span { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: #444; }
+    .dot { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
+    #summary { font-size: 13px; line-height: 1.5; background: #fafafa; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
+    #reasons { list-style: none; padding: 0; margin: 8px 0 0; display: flex; flex-wrap: wrap; gap: 6px; }
+    #reasons li { font-size: 11.5px; background: #fff1f2; color: #9f1239; border-radius: 999px; padding: 3px 9px; }
     #err { color: #b42318; font-size: 12px; margin-top: 6px; }
     #map { height: 100vh; }
-    .hidden { display: none; }
+    .hidden { display: none !important; }
   </style>
 </head>
 <body>
   <aside>
-    <h1>Tomato Live · ops</h1>
-    <p class="sub">Riders, orders and surge, refreshed every 3 s. <a href="/docs">API docs</a> · <a href="/demo/">order tracking</a></p>
+    <header>
+      <h1>🍅 Tomato Live · Ops</h1>
+      <p>Riders, orders, surge and delays · live every 3 s · <a href="/docs">API</a> · <a href="/demo/">tracking</a></p>
+    </header>
+    <div class="body">
 
     <div id="login">
       <label>Admin email</label><input id="email" value="admin@tomato.dev" />
@@ -44,12 +59,12 @@
 
     <div id="dash" class="hidden">
       <div class="grid">
-        <div class="tile"><div class="v" id="riders">-</div><div class="k">riders online (in view)</div></div>
-        <div class="tile"><div class="v" id="busy">-</div><div class="k">riders carrying orders</div></div>
-        <div class="tile"><div class="v" id="waiting">-</div><div class="k">orders waiting for a rider</div></div>
-        <div class="tile"><div class="v" id="late">-</div><div class="k">active orders late</div></div>
-        <div class="tile surge" id="surgeTile" style="grid-column: span 2">
-          <div class="v" id="surge">-</div><div class="k" id="surgeK">surge (zone around map centre)</div>
+        <div class="tile t1"><div class="v" id="riders">-</div><div class="k">🛵 riders online</div></div>
+        <div class="tile t2"><div class="v" id="busy">-</div><div class="k">📦 riders carrying orders</div></div>
+        <div class="tile t3"><div class="v" id="waiting">-</div><div class="k">🛎️ orders waiting for a rider</div></div>
+        <div class="tile t4"><div class="v" id="late">-</div><div class="k">⏰ active orders late</div></div>
+        <div class="tile surge" id="surgeTile">
+          <div class="v" id="surge">-</div><div class="k" id="surgeK">⚡ surge (zone around map centre)</div>
         </div>
       </div>
 
@@ -57,20 +72,21 @@
       <div class="legend">
         <span><i class="dot" style="background:#1a7f37"></i>rider free</span>
         <span><i class="dot" style="background:#bf8700"></i>part full</span>
-        <span><i class="dot" style="background:#d6332a"></i>full</span><br />
+        <span><i class="dot" style="background:#d6332a"></i>full</span>
         <span><i class="dot" style="background:#0969da"></i>order waiting</span>
         <span><i class="dot" style="background:#8250df"></i>assigned / on the way</span>
         <span><i class="dot" style="background:#fff;border:2px solid #d6332a"></i>late</span>
       </div>
 
-      <h2>Delays (AI ops classification)</h2>
+      <h2>Delay classification</h2>
       <div id="summary">-</div>
       <ul id="reasons"></ul>
 
       <h2>Map</h2>
-      <button class="ghost" id="recenter">Re-centre on latest order</button>
+      <button class="ghost" id="recenter">Re-centre on live activity</button>
       <button class="ghost" id="signout">Sign out</button>
       <div id="err2" style="color:#b42318;font-size:12px;margin-top:6px"></div>
+    </div>
     </div>
   </aside>
   <div id="map"></div>
@@ -78,8 +94,8 @@
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script>
     const $ = (id) => document.getElementById(id);
-    const map = L.map('map').setView([12.9716, 77.5946], 12);
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap' }).addTo(map);
+    const map = L.map('map').setView([12.9716, 77.5946], 13);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap contributors', maxZoom: 19 }).addTo(map);
     const layer = L.layerGroup().addTo(map);
     let token = sessionStorage.getItem('opsToken');
     let follow = true; // centre on the data until the user pans
@@ -123,7 +139,7 @@
       $('waiting').textContent = d.orders.filter((o) => o.status === 'READY' && !o.rider_id).length;
       $('late').textContent = d.orders.filter((o) => o.late).length;
       const s = d.surge;
-      $('surge').textContent = `${s.factor}× ${s.surging ? '· SURGING' : '· normal'}`;
+      $('surge').textContent = s.surging ? `⚡ ${s.factor}× surging` : `${s.factor}× normal`;
       $('surgeK').textContent = `${s.waiting} waiting / ${s.online} riders within ${s.radius_m / 1000} km · delivery fee ×${s.delivery_fee_multiplier}`;
       $('surgeTile').classList.toggle('on', s.surging);
     }
@@ -133,7 +149,7 @@
       $('summary').textContent = d.summary;
       const ul = $('reasons');
       ul.replaceChildren(...Object.entries(d.by_reason).sort((a, b) => b[1] - a[1]).map(([code, n]) => {
-        const li = document.createElement('li'); li.textContent = `${code}: ${n}`; return li;
+        const li = document.createElement('li'); li.textContent = `${code.replaceAll('_', ' ').toLowerCase()} · ${n}`; return li;
       }));
     }
 
