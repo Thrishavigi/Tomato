@@ -23,6 +23,7 @@ vi.mock('@anthropic-ai/sdk', () => {
 });
 
 const { config } = await import('../src/config.js');
+const { contradictsStatus } = await import('../src/modules/support/agent.js');
 const { actors, auth, readyOrder, setup, teardown } = await import('./helpers.js');
 
 let app: FastifyInstance;
@@ -54,8 +55,20 @@ describe('support assistant (LLM path)', () => {
     );
     const r = await ask('where is my order?');
     expect(r.statusCode).toBe(200);
-    expect(r.json()).toMatchObject({ source: 'llm', status: 'READY', order_id: orderId, tools_used: ['get_order_status'] });
+    expect(r.json()).toMatchObject({ source: 'llm', status: 'READY', order_id: orderId });
+    expect(r.json().tool_calls[0]).toMatchObject({ name: 'get_order_status', input: { order_id: orderId } });
     expect(seenRequests[0].model).toBe(config.supportModel);
+  });
+
+  it('discards an answer that contradicts the database status, even after calling the tool', async () => {
+    script.push(
+      { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 't2', name: 'get_order_status', input: { order_id: orderId } }] },
+      { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Good news, your order has been delivered!' }] },
+    );
+    const r = await ask('where is my order?');
+    expect(r.json()).toMatchObject({ source: 'rules', status: 'READY' });
+    expect(r.json().fallback_reason).toMatch(/contradiction/);
+    expect(r.json().answer).not.toMatch(/delivered/i);
   });
 
   it('falls back to the rules engine when the model answers without calling a tool', async () => {
@@ -89,5 +102,16 @@ describe('support assistant (LLM path)', () => {
     const r = await ask('why is it late?');
     expect(r.statusCode).toBe(200);
     expect(r.json()).toMatchObject({ source: 'rules', intent: 'late', status: 'READY' });
+  });
+});
+
+describe('contradiction guard', () => {
+  it('flags claims of a state the order is not in, but not future-tense ETAs', () => {
+    expect(contradictsStatus('Your order has been delivered.', 'READY')).not.toBeNull();
+    expect(contradictsStatus('It was cancelled by the restaurant.', 'ACCEPTED')).not.toBeNull();
+    expect(contradictsStatus('Your rider has picked up your food.', 'READY')).not.toBeNull();
+    expect(contradictsStatus('It will be delivered in about 12 minutes.', 'PICKED_UP')).toBeNull();
+    expect(contradictsStatus('Your rider has picked up your food.', 'PICKED_UP')).toBeNull();
+    expect(contradictsStatus('Your order was delivered at 1:05 pm.', 'DELIVERED')).toBeNull();
   });
 });
