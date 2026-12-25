@@ -49,6 +49,10 @@ export const config = {
   // AI support
   anthropicApiKey: process.env.ANTHROPIC_API_KEY ?? '',
   supportModel: process.env.SUPPORT_MODEL ?? 'claude-opus-5-5',
+  openaiApiKey: process.env.OPENAI_API_KEY ?? '',
+  openaiModel: process.env.OPENAI_MODEL ?? 'gpt-5.4-mini',
+  // Any OpenAI-compatible API works (e.g. Groq, Gemini): set its base URL + model.
+  openaiBaseUrl: process.env.OPENAI_BASE_URL || undefined,
 
   // Rate limiting (per user when authenticated, else per IP)
   rateLimitPerMinute: num('RATE_LIMIT_PER_MINUTE', 1200),

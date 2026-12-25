@@ -8,6 +8,7 @@ export default defineConfig({
       EVAL_HOOKS_ENABLED: 'true',
       SEED_DEMO: 'false',
       ANTHROPIC_API_KEY: '',
+      OPENAI_API_KEY: '',
       LOG_LEVEL: 'silent',
       WORKER_POLL_MS: '50',
       DISPATCH_RETRY_MS: '200',
