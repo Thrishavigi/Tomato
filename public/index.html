@@ -73,7 +73,7 @@
       es.addEventListener('status', (e) => {
         const d = JSON.parse(e.data);
         log('status', d);
-        $('status').textContent = d.status + (d.assigned ? ' · rider assigned' : '');
+        $('status').textContent = d.status + (d.assigned ? ' · rider assigned' : '') + (d.reassigning ? ' · finding a new rider' : '');
         showEta(d.eta);
       });
       es.addEventListener('location', (e) => {

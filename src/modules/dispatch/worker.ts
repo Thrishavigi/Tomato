@@ -1,7 +1,7 @@
 import type { FastifyBaseLogger } from 'fastify';
 import { config } from '../../config.js';
 import { claim, complete, fail, reschedule, type Job } from '../queue/jobs.js';
-import { expireOffer, reconcile, runDispatch } from './service.js';
+import { expireOffer, reconcile, releaseLostRiders, runDispatch } from './service.js';
 import { sweepOffline } from '../riders/locationStore.js';
 import { isIdle } from '../../lib/activity.js';
 import { pruneWebhookDeliveries } from '../payments/routes.js';
@@ -69,6 +69,8 @@ export function startWorker(log: FastifyBaseLogger, loops = 2) {
     setInterval(async () => {
       if (isIdle()) return;
       try {
+        const lost = await releaseLostRiders();
+        if (lost) log.warn({ count: lost }, 'orders taken back from silent riders and re-dispatched');
         const n = await reconcile();
         if (n) log.warn({ count: n }, 'reconciler re-queued stranded orders');
         await pruneWebhookDeliveries();

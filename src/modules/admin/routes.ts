@@ -5,6 +5,8 @@ import { bus } from '../../lib/bus.js';
 import { surgeFactor } from '../dispatch/service.js';
 import { delayReportFor } from '../support/tools.js';
 import type { OrderRow } from '../orders/service.js';
+import { latestPingPosition, onlineRidersNear } from '../riders/locationStore.js';
+import { surgeMultiplier } from '../dispatch/surge.js';
 
 // What ops should do about each delay class.
 const ACTION: Record<string, string> = {
@@ -84,5 +86,76 @@ export async function adminRoutes(app: FastifyInstance) {
         `Top causes: ${top.slice(0, 3).map(([code, n]) => `${code} ×${n} (${ACTION[code] ?? 'investigate'})`).join('; ')}.`
       : `All ${rows.length} active orders are on track.`;
     return { summary, active_orders: rows.length, flagged: flagged.length, late, by_reason, orders: flagged };
+  });
+
+  // Feeds the live ops map (/demo/ops.html): riders and active orders around a point, plus zone surge.
+  app.get<{ Querystring: { lat?: number; lng?: number; radius_m?: number } }>('/api/admin/live', {
+    ...admin,
+    schema: {
+      tags: ['admin'],
+      summary: 'Live map data: online riders, active orders and surge around a point',
+      description: 'Without lat/lng it centres on the rider who pinged most recently (else the newest active order). radius_m defaults to 15000 (max 50000).',
+      security: bearerSecurity,
+      querystring: {
+        type: 'object',
+        properties: {
+          lat: { type: 'number', minimum: -90, maximum: 90 },
+          lng: { type: 'number', minimum: -180, maximum: 180 },
+          radius_m: { type: 'number', minimum: 500, maximum: 50000, default: 15000 },
+        },
+      },
+    },
+  }, async (req) => {
+    let { lat, lng } = req.query;
+    const radius = req.query.radius_m ?? 15000;
+    if (lat === undefined || lng === undefined) {
+      const latest = await latestPingPosition();
+      if (latest) ({ lat, lng } = latest);
+    }
+    if (lat === undefined || lng === undefined) {
+      const { rows } = await pool.query(
+        `SELECT pickup_lat, pickup_lng FROM orders WHERE status NOT IN ('DELIVERED', 'CANCELLED') ORDER BY created_at DESC LIMIT 1`,
+      );
+      lat = rows[0]?.pickup_lat ?? 12.9716;
+      lng = rows[0]?.pickup_lng ?? 77.5946;
+    }
+    const center = { lat: lat!, lng: lng! };
+    const dLat = radius / 111320;
+    const dLng = radius / (111320 * Math.cos((center.lat * Math.PI) / 180));
+
+    const [riders, { rows: orders }, surge] = await Promise.all([
+      onlineRidersNear(center.lat, center.lng, radius),
+      pool.query(
+        `SELECT id, status, rider_id, payment_status, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, promised_at,
+                delivery_fee, surge_multiplier, promised_at < now() AS late
+           FROM orders
+          WHERE status NOT IN ('DELIVERED', 'CANCELLED')
+            AND pickup_lat BETWEEN $1 AND $2 AND pickup_lng BETWEEN $3 AND $4
+          ORDER BY created_at DESC LIMIT 1000`,
+        [center.lat - dLat, center.lat + dLat, center.lng - dLng, center.lng + dLng],
+      ),
+      surgeFactor(center),
+    ]);
+    const { rows: loads } = riders.length
+      ? await pool.query('SELECT id, active_orders, capacity FROM riders WHERE id = ANY($1::uuid[])', [riders.map((r) => r.rider_id)])
+      : { rows: [] as Array<{ id: string; active_orders: number; capacity: number }> };
+    const load = new Map(loads.map((l) => [l.id, l]));
+
+    return {
+      center,
+      radius_m: radius,
+      surge: { ...surge, delivery_fee_multiplier: surgeMultiplier(surge.factor) },
+      riders: riders.map((r) => ({ ...r, active_orders: load.get(r.rider_id)?.active_orders ?? 0, capacity: load.get(r.rider_id)?.capacity ?? 0 })),
+      orders: orders.map((o) => ({
+        id: o.id,
+        status: o.status,
+        payment_status: o.payment_status,
+        rider_id: o.rider_id,
+        late: o.late,
+        surge_multiplier: o.surge_multiplier,
+        pickup: { lat: o.pickup_lat, lng: o.pickup_lng },
+        dropoff: { lat: o.dropoff_lat, lng: o.dropoff_lng },
+      })),
+    };
   });
 }

@@ -44,6 +44,19 @@ export const config = {
   surgeZoneM: num('SURGE_ZONE_M', 5000),
   surgeThreshold: num('SURGE_THRESHOLD', 1.5),
   idlePauseMs: num('IDLE_PAUSE_MS', 5 * 60 * 1000),
+  // A rider who accepted but has been silent this long (and has not picked the food up) loses the
+  // order and it is dispatched again. Longer than the 60 s offline window on purpose: a short
+  // tunnel or network blip should not take an order away.
+  reassignLostRiders: bool('REASSIGN_LOST_RIDERS', true),
+  riderLostSeconds: num('RIDER_LOST_SECONDS', 120),
+
+  // Surge pricing: delivery fee x multiplier, chosen from the pickup zone's surge factor.
+  baseDeliveryFee: num('BASE_DELIVERY_FEE', 30),
+
+  // Location ping guard: at most this many pings per rider per window (normal is 1 per 5 s).
+  // A burst allowance rather than "1 per second" so a quick correction ping is never refused.
+  pingMaxPerWindow: num('PING_MAX_PER_WINDOW', 10),
+  pingWindowMs: num('PING_WINDOW_MS', 10000),
 
   // ETA model
   defaultSpeedMps: num('DEFAULT_SPEED_MPS', 5.5), // ~20 km/h city riding

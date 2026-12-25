@@ -67,6 +67,10 @@ CREATE TABLE IF NOT EXISTS orders (
   -- Idempotent creation: one order per (customer, Idempotency-Key), even under concurrent retries.
   CONSTRAINT orders_idempotency UNIQUE (customer_id, idempotency_key)
 );
+-- Surge pricing (added later; ADD COLUMN IF NOT EXISTS keeps boot-time migration idempotent).
+-- `total` stays the food total that the payment webhook is checked against.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_fee numeric(10, 2) NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS surge_multiplier numeric(4, 2) NOT NULL DEFAULT 1;
 CREATE INDEX IF NOT EXISTS orders_active_status_idx ON orders (status) WHERE status NOT IN ('DELIVERED', 'CANCELLED');
 CREATE INDEX IF NOT EXISTS orders_rider_idx ON orders (rider_id) WHERE rider_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS orders_customer_idx ON orders (customer_id, created_at DESC);

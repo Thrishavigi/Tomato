@@ -145,8 +145,10 @@ counting in a separate statement. The regression test fails on the old code.
 
 ### How location writes scale (walkthrough Q3)
 
-- A ping is **one pipelined Redis round trip** (`GEOADD`, `ZADD`, `HSET`, `EXPIRE`, `SMEMBERS`)
-  and **zero Postgres writes**. Postgres is touched only on the offline→online edge (`ZADD` returns 1).
+- A ping is **one Redis round trip**: a Lua script runs the ping guard (`INCR` a per-rider counter,
+  max 10 per 10 s, else 429) and then `GEOADD`, `ZADD`, `HSET`, `EXPIRE`, `SMEMBERS`, atomically.
+  **Zero Postgres writes.** Postgres is touched only on the offline→online edge (`ZADD` returns 1).
+  The guard protects the write path from a buggy app pinging in a loop, without costing a round trip.
 - 50k orders/day needs a few thousand riders: 5,000 riders / 5 s = 1,000 writes/s, trivial for
   Redis (~100k ops/s per core). 100k riders = 20k pings/s is still one Redis; beyond that, shard
   the GEO set by city or geohash prefix and route pings by rider region.
@@ -159,12 +161,29 @@ counting in a separate statement. The regression test fails on the old code.
   analytics, append pings to a stream (Redis Streams / Kafka) and batch them into a column store,
   never row-by-row into Postgres.
 
+### Rider goes silent after accepting (lost-rider recovery)
+
+Offline after 60 s only stops *new* offers. If a rider has **accepted** an order and sent nothing for
+120 s (`RIDER_LOST_SECONDS`, longer on purpose so a tunnel doesn't cost them the order) and the food
+is **not picked up yet**, the worker's 15 s timer takes it back: in one transaction (order lock, then
+rider lock, as everywhere) the accepted offer is cancelled, the rider's `active_orders` drops by one,
+`rider_id` is cleared, a `RIDER_LOST` event is written and a dispatch job is queued. The silence is
+re-checked under the lock, so a ping that arrives meanwhile wins. The customer's stream gets
+`status` with `reassigning:true`; the rider's offer stream gets `order_revoked`; a late
+`PICKED_UP` from the old rider is refused. After `PICKED_UP` we never reassign (the food is with
+the rider): the delay report shows `RIDER_SIGNAL_LOST` for ops instead.
+
 ## Realtime tracking and ETA
 
 SSE (`GET /api/orders/:id/track`) instead of WebSocket: the traffic is one-way, works through
 proxies and plain HTTP, and `EventSource` reconnects on its own. Status changes and pings publish
 to an in-process bus keyed by order id. With multiple API instances, the bus swaps to Redis
 pub/sub (`order:<id>` channels) behind the same `publish`/`subscribe` interface.
+
+Riders can also get offers pushed instead of polling: `GET /api/riders/:id/stream` (SSE) sends
+`offer` as soon as the offer is committed, `offer_closed` on expiry / decline / cancellation, and
+`order_revoked`. It subscribes before reading its snapshot, so an offer made in between is not lost.
+Polling `GET /api/riders/:id/offers` stays (the test contract uses it).
 
 ETA (`lib/geo.ts`): road distance ≈ haversine × 1.3; speed = the rider's reported speed when
 plausible (1.5-25 m/s), else 20 km/h.
@@ -190,7 +209,15 @@ plausible (1.5-25 m/s), else 20 km/h.
   side effects and the provider stops retrying. Concurrent deliveries serialize on both primary keys.
 - A delivery that fails (unknown order, amount mismatch) rolls back entirely, including its signature
   row, so a corrected retry is not mistaken for a replay.
-- `amount` must match the order total (rupees or paise); otherwise 422, and nothing is recorded.
+- `amount` must match the order total, or total + the surge-priced delivery fee (`amount_payable`),
+  in rupees or paise; otherwise 422, and nothing is recorded.
+
+### Surge pricing
+
+The delivery fee is ₹30 × a stepped multiplier from the pickup zone's surge factor (waiting orders /
+online riders within 5 km): ×1.25 above 1.5, ×1.5 above 3, ×2 above 5. It is fixed when the order is
+created (an idempotent replay returns the same price) and stored in `delivery_fee` /
+`surge_multiplier`. `total` stays the food total, so the payment contract does not change.
 - Payment only sets `payment_status = PAID`; `PLACED → ACCEPTED` is refused until then.
   A payment for a cancelled order is recorded as `order_cancelled_refund_due`.
 
@@ -225,6 +252,15 @@ IN_TRANSIT_DELAY. Lateness compares (now + ETA) with `promised_at`. `GET /api/ad
 one-line summary, counts by reason with a suggested action for each (e.g. NO_RIDER_AVAILABLE → "add
 riders / raise surge in this zone"), and every flagged order with its reasons, worst first.
 
+## Observability
+
+`GET /metrics` (Prometheus text format, no dependency): offers created (by `batched`), accepted,
+expired, rejected, accept conflicts by code, dispatch runs with no rider, orders reassigned, pings
+stored / throttled, webhooks by outcome, support answers by source, HTTP requests by route template
+and status, and a **READY → accepted histogram**. Gauges (active orders by status, riders online,
+queue backlog, dead jobs, open streams) are read fresh on each scrape. `/demo/ops.html` is the
+human view: a live map of riders (coloured by load) and orders, zone surge and the delay summary.
+
 ## Trade-offs
 
 | Decision | Why | Cost / what I'd change at scale |
@@ -236,11 +272,12 @@ riders / raise surge in this zone"), and every flagged order with its reasons, w
 | Straight-line × 1.3 ETA | No external routing API, deterministic | Use a routing engine (OSRM) plus historical speed by time of day |
 | Surge measured per 5 km zone around the pickup (bounding-box count + GEOSEARCH) | A backlog in one area shouldn't send riders across the city | A count query per dispatch; at scale keep per-geohash counters in Redis |
 | In-memory rate-limit counters | No extra Redis call per request (Upstash free tier) | With several API instances each has its own counters; use the Redis store of `@fastify/rate-limit` |
-| Riders poll for offers | Matches the required contract; simple | Push offers over SSE/WebSocket/FCM to cut latency |
+| Counters in process memory | No dependency, zero cost per event | Per instance; Prometheus scrapes each instance and sums, which is the normal model |
+| Riders poll for offers, push offered too | Polling matches the required contract; `/api/riders/:id/stream` pushes offers over SSE | On mobile, use FCM/APNs so offers arrive with the app in the background |
 | Free-tier hosting with idle pause | Must stay up until 31 Jan at zero cost | Cold start after idle; for production: always-on instances, separate worker processes |
 
 ## What I'd do next
 
-Push offers to riders (SSE channel per rider), Redis pub/sub bus for multi-instance, OSRM-based
-ETA learning from delivered-order history, refunds for payments on cancelled orders, per-zone
-surge pricing, and OpenTelemetry tracing across API → queue → worker.
+Redis pub/sub bus for multi-instance (tracking and offer streams), OSRM-based ETA learning from
+delivered-order history, refunds for payments on cancelled orders, broadcasting offers to the top 3
+riders (first accept wins, same locks), and OpenTelemetry tracing across API → queue → worker.

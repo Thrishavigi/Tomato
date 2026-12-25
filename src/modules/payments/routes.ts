@@ -5,6 +5,7 @@ import { AppError } from '../../lib/errors.js';
 import { bus } from '../../lib/bus.js';
 import { verifySignature } from './signature.js';
 import { addEvent } from '../orders/service.js';
+import { m } from '../../lib/metrics.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -58,6 +59,7 @@ export async function paymentRoutes(app: FastifyInstance) {
         const check = verifySignature(req.headers['x-signature'] as string | undefined, req.rawBody ?? '', config.webhookSecret, config.webhookToleranceSeconds);
         if (!check.ok) {
           req.log.warn({ code: check.code }, 'webhook rejected');
+          m.webhooks({ outcome: 'bad_signature' });
           throw new AppError(401, check.code, check.message);
         }
 
@@ -82,6 +84,7 @@ export async function paymentRoutes(app: FastifyInstance) {
             [check.signature, b.id],
           );
           if (!fresh.rows[0]) {
+            m.webhooks({ outcome: 'replayed' });
             throw new AppError(409, 'WEBHOOK_REPLAYED', 'This exact signed request was already received; replays are rejected');
           }
           const ins = await c.query(
@@ -89,7 +92,7 @@ export async function paymentRoutes(app: FastifyInstance) {
              VALUES ($1, $2, $3, $4, 'processing', $5) ON CONFLICT (event_id) DO NOTHING RETURNING event_id`,
             [b.id, orderId, b.type, b.data.amount ?? null, b],
           );
-          if (!ins.rows[0]) return { status: 200, body: { received: true, duplicate: true } };
+          if (!ins.rows[0]) return { status: 200, body: { received: true, duplicate: true }, outcome: 'duplicate' };
 
           const setOutcome = (o: string) => c.query('UPDATE payment_events SET outcome = $2 WHERE event_id = $1', [b.id, o]);
 
@@ -97,12 +100,13 @@ export async function paymentRoutes(app: FastifyInstance) {
             await setOutcome('ignored');
             return { status: 200, body: { received: true, ignored: true } };
           }
-          const { rows } = await c.query('SELECT id, total, status, payment_status FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
+          const { rows } = await c.query('SELECT id, total, delivery_fee, status, payment_status FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
           const order = rows[0];
           if (!order) throw new AppError(404, 'ORDER_NOT_FOUND', 'order not found'); // rolls back: provider may retry
           const amount = Number(b.data.amount);
-          // Accept amount in rupees (== total) or in paise (== total*100).
-          const matches = Number.isFinite(amount) && (Math.abs(amount - order.total) < 0.01 || Math.abs(amount - order.total * 100) < 0.5);
+          // Accept the food total or total + surge-priced delivery fee, in rupees or in paise (x100).
+          const payable = [Number(order.total), Number(order.total) + Number(order.delivery_fee)];
+          const matches = Number.isFinite(amount) && payable.some((p) => Math.abs(amount - p) < 0.01 || Math.abs(amount - p * 100) < 0.5);
           if (!matches) {
             throw new AppError(422, 'AMOUNT_MISMATCH', `Paid amount ${b.data.amount} does not match order total ${order.total}`);
           }
@@ -124,6 +128,7 @@ export async function paymentRoutes(app: FastifyInstance) {
         if ('publish' in result) {
           bus.publish(orderId, { type: 'status', data: { order_id: orderId, status: 'PLACED', payment_status: 'PAID' } });
         }
+        m.webhooks({ outcome: 'outcome' in result ? String(result.outcome) : 'processed' });
         return reply.status(result.status).send(result.body);
       },
     );

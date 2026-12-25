@@ -24,7 +24,7 @@ npm install
 createdb tomato && createdb tomato_test
 cp .env.example .env          # defaults work for a local Postgres/Redis
 npm run dev                   # http://localhost:3000/docs  (schema is created on boot)
-npm test                      # 36 integration tests against tomato_test + Redis db 1
+npm test                      # 46 integration tests against tomato_test + Redis db 1
 npm run simulate              # 100 riders + 200 orders against BASE_URL (default localhost:3000)
 ```
 
@@ -64,18 +64,21 @@ Auth: `Authorization: Bearer <jwt>`.
 | Method & path | Who | Notes |
 |---|---|---|
 | `POST /api/orders` | customer | **Requires `Idempotency-Key` header.** Body `{restaurant_id, items:[{name, price, quantity}], delivery_location?}`. 201 new, 200 replay (`Idempotent-Replayed: true`), 422 key reused with a different body |
-| `GET /api/orders/:id` | owner / restaurant / rider / admin | Order JSON (`id`, `status`, `total`, `payment_status`, `rider_id`, timestamps, live `eta`) |
+| `GET /api/orders/:id` | owner / restaurant / rider / admin | Order JSON (`id`, `status`, `total`, `delivery_fee`, `surge_multiplier`, `amount_payable`, `payment_status`, `rider_id`, timestamps, live `eta`) |
 | `POST /api/orders/:id/status` | depends | `{status, reason?}`. See state machine below |
 | `GET /api/orders/:id/track` | owner / admin | **SSE** live tracking (below) |
 | `GET /api/orders/:id/timeline` | same as GET | Audit log of every event |
-| `POST /api/riders/:id/location` | that rider | `{lat, lng, speed?, heading?}`, every ~5 s. 202 |
+| `POST /api/riders/:id/location` | that rider | `{lat, lng, speed?, heading?}`, every ~5 s. 202. More than 10 pings in 10 s → 429 `PING_RATE_LIMITED` + `Retry-After` |
 | `GET /api/riders/:id/offers` | that rider | `{"offers":[{"offer_id","order_id","expires_at",...}]}` |
+| `GET /api/riders/:id/stream` | that rider | **SSE** offer push: `snapshot`, `offer`, `offer_closed`, `order_revoked` (polling above still works) |
 | `POST /api/riders/:id/offers/:offerId/accept` | that rider | 200, or 409 `OFFER_EXPIRED` / `ORDER_ALREADY_ASSIGNED` / `RIDER_AT_CAPACITY` |
 | `POST /api/riders/:id/offers/:offerId/reject` | that rider | Moves the order to the next rider right away |
 | `POST /api/payments/webhook` | provider | `X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret,"<t>.<raw body>")>`. Forged → 401, stale (>5 min) → 401, exact replay → 409 `WEBHOOK_REPLAYED`, re-signed retry → 200 `{duplicate:true}` |
 | `POST /api/support/ask` | customer / admin | `{question, order_id?}` → `{answer, status (from DB), delay, source, tool_calls[]}` |
 | `POST /api/eval/actors` | test hook | `{"riders","restaurants","customers","near":{lat,lng},"rider_capacity"}` |
-| `GET /api/admin/stats` · `/integrity` · `/delays` | admin | Ops numbers, dispatch invariants, delay classification |
+| `GET /api/admin/stats` · `/integrity` · `/delays` · `/live` | admin | Ops numbers + surge (`?lat=&lng=` for a zone), dispatch invariants, delay classification, live map data |
+| `GET /metrics` | anyone | Prometheus metrics |
+| `/demo/` · `/demo/ops.html` | browser | Customer tracking page · live ops map (admin login) |
 | `POST /api/auth/register` · `/login`, `GET /api/auth/me` | anyone | JWT auth |
 
 ### Order state machine
@@ -108,7 +111,7 @@ curl -N "https://<host>/api/orders/<id>/track?token=<customer jwt>"
 | event | when | data |
 |---|---|---|
 | `snapshot` | on connect | `{order (with eta), rider_location}` |
-| `status` | status change, payment, rider assigned | `{order_id, status, rider_id, assigned?, eta}` |
+| `status` | status change, payment, rider assigned, rider lost | `{order_id, status, rider_id, assigned?, reassigning?, eta}` |
 | `location` | every rider ping while the order is active | `{order_id, status, lat, lng, heading, speed, eta, at}` |
 | `: ping` (comment) | every 15 s | keeps proxies from closing the stream |
 
@@ -146,11 +149,17 @@ curl -XPOST $H/api/riders/$RIDER/offers/$OFFER/accept -H "authorization: Bearer 
 | M5 | SSE tracking with live ETA | ✅ | `src/modules/tracking/*`, `src/lib/geo.ts` |
 | M6 | Signed, idempotent payment webhook gating acceptance; forged and replayed rejected | ✅ | `src/modules/payments/*` |
 | M7 | AI support via tool calls (trace in every response) + delay classification for ops | ✅ | `src/modules/support/*`, `GET /api/admin/delays` (summary + per-order reasons + suggested action) |
-| G1 | Integration tests for dispatch races | ✅ | `test/dispatch.test.ts` (36 tests total) |
+| G1 | Integration tests for dispatch races | ✅ | `test/dispatch.test.ts` (46 tests total) |
 | G2 | Simulator: 200 orders, 100 moving riders | ✅ | `scripts/simulate.ts` |
 | Bonus | Batching 2 orders on one route | ✅ | a rider already carrying an order from the same restaurant (≤300 m) with a drop-off ≤2 km away is preferred over a nearer free rider; offer is flagged `batched:true`. Test: `batching` in `test/dispatch.test.ts` |
 | Bonus | Surge-aware assignment | ✅ | per zone: waiting orders / online riders within 5 km of the pickup > 1.5 widens the search to 15 km, so a backlog in one area doesn't affect another. `GET /api/admin/stats?lat=&lng=` shows city and zone surge. Test: `surge-aware assignment` |
 | Bonus | Rate limiting | ✅ | per user (JWT subject) or IP: 1200/min overall, 30/min on login, 20/min on support; 429 `RATE_LIMITED` in the standard error format. Test: `rate limiting` |
+| Extra | Lost-rider recovery | ✅ | rider accepted but silent 120 s before pickup → order taken back and re-dispatched; customer stream gets `reassigning:true`, rider stream gets `order_revoked`. Never after PICKED_UP. Test: `lost-rider recovery` in `test/extras.test.ts` |
+| Extra | Surge pricing | ✅ | delivery fee ₹30 × 1 / 1.25 / 1.5 / 2 by zone surge factor (>1.5 / >3 / >5), fixed at order creation; `total` is unchanged, webhook accepts `total` or `amount_payable`. Test: `surge pricing` |
+| Extra | Offer push (SSE) | ✅ | `GET /api/riders/:id/stream`: offers arrive the moment they are made instead of on the next poll. Test: `rider offer stream` |
+| Extra | Live ops map | ✅ | `/demo/ops.html`: riders coloured by load, orders by state, late orders, zone surge and the delay summary, refreshed every 3 s |
+| Extra | Location ping guard | ✅ | at most 10 pings / 10 s per rider, checked inside the same Lua script as the writes (still one Redis round trip). Test: `location ping guard` |
+| Extra | Prometheus metrics | ✅ | `GET /metrics`: offers created/accepted/expired, accept conflicts, time-to-assign histogram, pings, webhooks by outcome, support answers by source, queue backlog, riders online. Test: `/metrics` |
 
 **Measured on the live deployment** (Render free tier, Singapore; `RIDERS=100 ORDERS=300 ORDER_WINDOW_S=120 npm run simulate`):
 300/300 orders delivered, **0 double assignments, 0 riders over capacity, 0 accept conflicts, 0 5xx**
@@ -158,7 +167,7 @@ across 34,922 requests; READY → rider accepted **p50 1.0 s, p95 1.9 s**.
 
 ## Tests
 
-`npm test` runs 36 tests against real Postgres and Redis:
+`npm test` runs 46 tests against real Postgres and Redis:
 
 - concurrent dispatch of one order → exactly one offer
 - 15 parallel accepts of one offer → exactly one 200
@@ -170,6 +179,7 @@ across 34,922 requests; READY → rider accepted **p50 1.0 s, p95 1.9 s**.
 - webhook: forged / tampered / stale → 401; byte-identical replay (8 fired at once) → one 200 + seven 409 `WEBHOOK_REPLAYED`; provider retry with a fresh signature → 200 duplicate, no side effects
 - full state-machine edge table; cancellation rules
 - support: answers come through tool calls (trace checked), ungrounded or status-contradicting LLM answers discarded, API failure fallback (Claude mocked)
+- bonus: batching, per-zone surge, rate limiting; extras: lost-rider recovery (and never after pickup), surge pricing + webhook amount, offer stream over real HTTP, ping guard, ops map data, `/metrics`
 
 ## Deploy (Render + Neon + Upstash, all free)
 

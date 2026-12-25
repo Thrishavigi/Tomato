@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tomato Live · ops map</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    :root { font-family: system-ui, sans-serif; color: #1f2328; }
+    body { margin: 0; display: grid; grid-template-columns: 340px 1fr; height: 100vh; }
+    aside { padding: 16px; overflow: auto; border-right: 1px solid #ddd; }
+    h1 { font-size: 18px; margin: 0 0 4px; color: #d6332a; }
+    h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: #666; margin: 18px 0 6px; }
+    p.sub { margin: 0 0 12px; color: #666; font-size: 13px; }
+    label { display: block; font-size: 12px; color: #555; margin-top: 8px; }
+    input { width: 100%; box-sizing: border-box; padding: 7px; font: inherit; font-size: 13px; }
+    button { margin-top: 10px; padding: 7px 12px; background: #d6332a; color: #fff; border: 0; border-radius: 6px; font: inherit; font-size: 13px; cursor: pointer; }
+    button.ghost { background: #fff; color: #d6332a; border: 1px solid #d6332a; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .tile { border: 1px solid #e3e3e3; border-radius: 8px; padding: 8px 10px; }
+    .tile .v { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .tile .k { font-size: 12px; color: #666; }
+    .surge.on { border-color: #d6332a; background: #fff3f2; }
+    .legend span { display: inline-flex; align-items: center; gap: 4px; margin-right: 10px; font-size: 12px; color: #444; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+    #summary { font-size: 13px; line-height: 1.45; }
+    #reasons { font-size: 12px; margin: 6px 0 0; padding-left: 18px; color: #444; }
+    #err { color: #b42318; font-size: 12px; margin-top: 6px; }
+    #map { height: 100vh; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <aside>
+    <h1>Tomato Live · ops</h1>
+    <p class="sub">Riders, orders and surge, refreshed every 3 s. <a href="/docs">API docs</a> · <a href="/demo/">order tracking</a></p>
+
+    <div id="login">
+      <label>Admin email</label><input id="email" value="admin@tomato.dev" />
+      <label>Password</label><input id="password" type="password" placeholder="see README test logins" />
+      <button id="signin">Sign in</button>
+      <div id="err"></div>
+    </div>
+
+    <div id="dash" class="hidden">
+      <div class="grid">
+        <div class="tile"><div class="v" id="riders">-</div><div class="k">riders online (in view)</div></div>
+        <div class="tile"><div class="v" id="busy">-</div><div class="k">riders carrying orders</div></div>
+        <div class="tile"><div class="v" id="waiting">-</div><div class="k">orders waiting for a rider</div></div>
+        <div class="tile"><div class="v" id="late">-</div><div class="k">active orders late</div></div>
+        <div class="tile surge" id="surgeTile" style="grid-column: span 2">
+          <div class="v" id="surge">-</div><div class="k" id="surgeK">surge (zone around map centre)</div>
+        </div>
+      </div>
+
+      <h2>Legend</h2>
+      <div class="legend">
+        <span><i class="dot" style="background:#1a7f37"></i>rider free</span>
+        <span><i class="dot" style="background:#bf8700"></i>part full</span>
+        <span><i class="dot" style="background:#d6332a"></i>full</span><br />
+        <span><i class="dot" style="background:#0969da"></i>order waiting</span>
+        <span><i class="dot" style="background:#8250df"></i>assigned / on the way</span>
+        <span><i class="dot" style="background:#fff;border:2px solid #d6332a"></i>late</span>
+      </div>
+
+      <h2>Delays (AI ops classification)</h2>
+      <div id="summary">-</div>
+      <ul id="reasons"></ul>
+
+      <h2>Map</h2>
+      <button class="ghost" id="recenter">Re-centre on latest order</button>
+      <button class="ghost" id="signout">Sign out</button>
+      <div id="err2" style="color:#b42318;font-size:12px;margin-top:6px"></div>
+    </div>
+  </aside>
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const map = L.map('map').setView([12.9716, 77.5946], 12);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap' }).addTo(map);
+    const layer = L.layerGroup().addTo(map);
+    let token = sessionStorage.getItem('opsToken');
+    let follow = true; // centre on the data until the user pans
+    let timers = [];
+
+    const api = async (path) => {
+      const r = await fetch(path, { headers: { authorization: 'Bearer ' + token } });
+      const d = await r.json().catch(() => ({}));
+      if (r.status === 401 || r.status === 403) { signOut(); throw new Error('Signed out'); }
+      if (!r.ok) throw new Error(d?.error?.message || r.status);
+      return d;
+    };
+
+    async function refreshMap() {
+      const c = map.getCenter();
+      const q = follow ? '' : `?lat=${c.lat}&lng=${c.lng}&radius_m=${Math.min(50000, Math.max(2000, map.distance(map.getBounds().getNorthWest(), c)))}`;
+      const d = await api('/api/admin/live' + q);
+      if (follow) { map.setView([d.center.lat, d.center.lng], map.getZoom()); }
+      layer.clearLayers();
+      const riderPos = new Map(d.riders.map((r) => [r.rider_id, r]));
+      for (const o of d.orders) {
+        const waiting = o.status === 'READY' && !o.rider_id;
+        const color = waiting ? '#0969da' : o.rider_id ? '#8250df' : '#57606a';
+        L.circleMarker([o.pickup.lat, o.pickup.lng], { radius: 5, color: o.late ? '#d6332a' : color, weight: o.late ? 3 : 1, fillColor: color, fillOpacity: 0.85 })
+          .bindTooltip(`order ${o.id.slice(0, 8)} · ${o.status}${o.late ? ' · LATE' : ''}${o.surge_multiplier > 1 ? ` · surge ×${o.surge_multiplier}` : ''}`)
+          .addTo(layer);
+        const rp = o.rider_id && riderPos.get(o.rider_id);
+        if (rp) {
+          const target = o.status === 'PICKED_UP' ? o.dropoff : o.pickup;
+          L.polyline([[rp.lat, rp.lng], [target.lat, target.lng]], { color: '#8250df', weight: 1.5, opacity: 0.6, dashArray: '4 4' }).addTo(layer);
+        }
+      }
+      for (const r of d.riders) {
+        const color = r.active_orders === 0 ? '#1a7f37' : r.active_orders >= r.capacity ? '#d6332a' : '#bf8700';
+        L.circleMarker([r.lat, r.lng], { radius: 6, color: '#fff', weight: 1.5, fillColor: color, fillOpacity: 1 })
+          .bindTooltip(`rider ${r.rider_id.slice(0, 8)} · ${r.active_orders}/${r.capacity}`)
+          .addTo(layer);
+      }
+      $('riders').textContent = d.riders.length;
+      $('busy').textContent = d.riders.filter((r) => r.active_orders > 0).length;
+      $('waiting').textContent = d.orders.filter((o) => o.status === 'READY' && !o.rider_id).length;
+      $('late').textContent = d.orders.filter((o) => o.late).length;
+      const s = d.surge;
+      $('surge').textContent = `${s.factor}× ${s.surging ? '· SURGING' : '· normal'}`;
+      $('surgeK').textContent = `${s.waiting} waiting / ${s.online} riders within ${s.radius_m / 1000} km · delivery fee ×${s.delivery_fee_multiplier}`;
+      $('surgeTile').classList.toggle('on', s.surging);
+    }
+
+    async function refreshDelays() {
+      const d = await api('/api/admin/delays');
+      $('summary').textContent = d.summary;
+      const ul = $('reasons');
+      ul.replaceChildren(...Object.entries(d.by_reason).sort((a, b) => b[1] - a[1]).map(([code, n]) => {
+        const li = document.createElement('li'); li.textContent = `${code}: ${n}`; return li;
+      }));
+    }
+
+    const safe = (fn) => () => fn().then(() => ($('err2').textContent = '')).catch((e) => ($('err2').textContent = e.message));
+    function start() {
+      $('login').classList.add('hidden'); $('dash').classList.remove('hidden');
+      safe(refreshMap)(); safe(refreshDelays)();
+      timers = [setInterval(safe(refreshMap), 3000), setInterval(safe(refreshDelays), 10000)];
+    }
+    function signOut() {
+      timers.forEach(clearInterval); timers = [];
+      token = null; sessionStorage.removeItem('opsToken');
+      $('dash').classList.add('hidden'); $('login').classList.remove('hidden');
+    }
+
+    map.on('dragstart', () => (follow = false));
+    $('recenter').onclick = () => { follow = true; safe(refreshMap)(); };
+    $('signout').onclick = signOut;
+    $('signin').onclick = async () => {
+      $('err').textContent = '';
+      const r = await fetch('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: $('email').value, password: $('password').value }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) return ($('err').textContent = d?.error?.message || 'Login failed');
+      token = d.token; sessionStorage.setItem('opsToken', token); start();
+    };
+    if (token) start();
+  </script>
+</body>
+</html>

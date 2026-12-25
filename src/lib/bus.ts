@@ -1,12 +1,14 @@
-// In-process pub/sub for tracking events, keyed by order id.
+// In-process pub/sub, keyed by order id (customer tracking) or riderChannel(id) (offer stream).
 // We deploy one instance, so an in-memory bus is enough. With several API instances,
 // swap publish/subscribe for Redis PUBLISH/SUBSCRIBE on channel `order:<id>`;
 // the callers do not change.
 
 export interface TrackingEvent {
-  type: 'status' | 'location' | 'offer';
+  type: 'status' | 'location' | 'offer' | 'offer_closed' | 'order_revoked';
   data: Record<string, unknown>;
 }
+
+export const riderChannel = (riderId: string) => `rider:${riderId}`;
 
 type Listener = (e: TrackingEvent) => void;
 
