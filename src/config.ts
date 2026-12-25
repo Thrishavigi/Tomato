@@ -1,0 +1,58 @@
+// Every tunable lives here and comes from the environment, so the same build
+// runs locally, in tests and on Render with different settings.
+
+function num(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) throw new Error(`Env ${name} must be a number, got "${raw}"`);
+  return n;
+}
+
+function bool(name: string, fallback: boolean): boolean {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  return ['1', 'true', 'yes', 'on'].includes(raw.toLowerCase());
+}
+
+export const config = {
+  port: num('PORT', 3000),
+  // all = API + dispatch worker in one process (what we deploy). api / worker split them.
+  role: (process.env.ROLE ?? 'all') as 'all' | 'api' | 'worker',
+  databaseUrl: process.env.DATABASE_URL ?? 'postgres://localhost:5432/tomato',
+  pgPoolMax: num('PG_POOL_MAX', 10),
+  redisUrl: process.env.REDIS_URL ?? 'redis://localhost:6379',
+  jwtSecret: process.env.JWT_SECRET ?? 'dev-only-secret-change-me',
+  jwtTtl: process.env.JWT_TTL ?? '7d',
+  webhookSecret: process.env.WEBHOOK_SECRET ?? 'whsec_aiopen_r2_test',
+  webhookToleranceSeconds: num('WEBHOOK_TOLERANCE_SECONDS', 300),
+  evalHooksEnabled: bool('EVAL_HOOKS_ENABLED', false),
+  seedDemo: bool('SEED_DEMO', true),
+  adminEmail: process.env.ADMIN_EMAIL ?? 'admin@tomato.dev',
+  adminPassword: process.env.ADMIN_PASSWORD ?? 'Admin@123',
+
+  // Dispatch
+  offerTtlSeconds: num('OFFER_TTL_SECONDS', 30),
+  riderOfflineSeconds: num('RIDER_OFFLINE_SECONDS', 60),
+  dispatchRadiiM: (process.env.DISPATCH_RADII_M ?? '3000,6000,10000').split(',').map(Number),
+  dispatchRetryMs: num('DISPATCH_RETRY_MS', 2000),
+  workerConcurrency: num('WORKER_CONCURRENCY', 8),
+  workerPollMs: num('WORKER_POLL_MS', 250),
+  sweepIntervalMs: num('SWEEP_INTERVAL_MS', 10000),
+  batchingEnabled: bool('BATCHING_ENABLED', true),
+  idlePauseMs: num('IDLE_PAUSE_MS', 5 * 60 * 1000),
+
+  // ETA model
+  defaultSpeedMps: num('DEFAULT_SPEED_MPS', 5.5), // ~20 km/h city riding
+  roadFactor: num('ROAD_FACTOR', 1.3), // straight line -> road distance
+
+  // AI support
+  anthropicApiKey: process.env.ANTHROPIC_API_KEY ?? '',
+  supportModel: process.env.SUPPORT_MODEL ?? 'claude-opus-5-5',
+
+  // Rate limiting (per user when authenticated, else per IP)
+  rateLimitPerMinute: num('RATE_LIMIT_PER_MINUTE', 1200),
+  logLevel: process.env.LOG_LEVEL ?? 'info',
+};
+
+export type Config = typeof config;
