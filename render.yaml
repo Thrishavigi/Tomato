@@ -5,6 +5,7 @@ services:
     name: tomato-live
     runtime: node
     plan: free
+    region: singapore # same region as Neon + Upstash (ap-southeast-1)
     buildCommand: npm ci && npm run build
     startCommand: npm start
     healthCheckPath: /health
