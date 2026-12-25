@@ -24,7 +24,7 @@ npm install
 createdb tomato && createdb tomato_test
 cp .env.example .env          # defaults work for a local Postgres/Redis
 npm run dev                   # http://localhost:3000/docs  (schema is created on boot)
-npm test                      # 29 integration tests against tomato_test + Redis db 1
+npm test                      # 33 integration tests against tomato_test + Redis db 1
 npm run simulate              # 100 riders + 200 orders against BASE_URL (default localhost:3000)
 ```
 
@@ -71,8 +71,8 @@ Auth: `Authorization: Bearer <jwt>`.
 | `GET /api/riders/:id/offers` | that rider | `{"offers":[{"offer_id","order_id","expires_at",...}]}` |
 | `POST /api/riders/:id/offers/:offerId/accept` | that rider | 200, or 409 `OFFER_EXPIRED` / `ORDER_ALREADY_ASSIGNED` / `RIDER_AT_CAPACITY` |
 | `POST /api/riders/:id/offers/:offerId/reject` | that rider | Moves the order to the next rider right away |
-| `POST /api/payments/webhook` | provider | `X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret,"<t>.<raw body>")>` |
-| `POST /api/support/ask` | customer / admin | `{question, order_id?}` → grounded answer |
+| `POST /api/payments/webhook` | provider | `X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret,"<t>.<raw body>")>`. Forged → 401, stale (>5 min) → 401, exact replay → 409 `WEBHOOK_REPLAYED`, re-signed retry → 200 `{duplicate:true}` |
+| `POST /api/support/ask` | customer / admin | `{question, order_id?}` → `{answer, status (from DB), delay, source, tool_calls[]}` |
 | `POST /api/eval/actors` | test hook | `{"riders","restaurants","customers","near":{lat,lng},"rider_capacity"}` |
 | `GET /api/admin/stats` · `/integrity` · `/delays` | admin | Ops numbers, dispatch invariants, delay classification |
 | `POST /api/auth/register` · `/login`, `GET /api/auth/me` | anyone | JWT auth |
@@ -143,9 +143,9 @@ curl -XPOST $H/api/riders/$RIDER/offers/$OFFER/accept -H "authorization: Bearer 
 | M3 | Redis GEO locations, 60 s offline | ✅ | `src/modules/riders/locationStore.ts` |
 | M4 | Queue-driven dispatch, 30 s offers, race-safe | ✅ | `src/modules/dispatch/*`, `src/modules/queue/jobs.ts` |
 | M5 | SSE tracking with live ETA | ✅ | `src/modules/tracking/*`, `src/lib/geo.ts` |
-| M6 | Signed, idempotent payment webhook gating acceptance | ✅ | `src/modules/payments/*` |
-| M7 | AI support via tool calls + delay classification | ✅ | `src/modules/support/*`, `GET /api/admin/delays` |
-| G1 | Integration tests for dispatch races | ✅ | `test/dispatch.test.ts` (29 tests total) |
+| M6 | Signed, idempotent payment webhook gating acceptance; forged and replayed rejected | ✅ | `src/modules/payments/*` |
+| M7 | AI support via tool calls (trace in every response) + delay classification for ops | ✅ | `src/modules/support/*`, `GET /api/admin/delays` (summary + per-order reasons + suggested action) |
+| G1 | Integration tests for dispatch races | ✅ | `test/dispatch.test.ts` (33 tests total) |
 | G2 | Simulator: 200 orders, 100 moving riders | ✅ | `scripts/simulate.ts` |
 | Bonus | Batching 2 orders on one route | ✅ | rider already carrying an order from the same restaurant going the same way is preferred |
 | Bonus | Surge-aware assignment | ✅ | waiting orders / online riders > 1.5 widens the search radius; shown in `/api/admin/stats` |
@@ -157,7 +157,7 @@ across 34,922 requests; READY → rider accepted **p50 1.0 s, p95 1.9 s**.
 
 ## Tests
 
-`npm test` runs 29 tests against real Postgres and Redis:
+`npm test` runs 33 tests against real Postgres and Redis:
 
 - concurrent dispatch of one order → exactly one offer
 - 15 parallel accepts of one offer → exactly one 200
@@ -166,9 +166,9 @@ across 34,922 requests; READY → rider accepted **p50 1.0 s, p95 1.9 s**.
 - late accept → 409 `OFFER_EXPIRED`, order moves to a different rider
 - end to end: 20 riders race for 60 orders with the real worker → invariants hold
 - idempotency: 20 concurrent creates with one key → one order
-- webhook: forged / tampered / stale rejected; 8 concurrent deliveries processed once
+- webhook: forged / tampered / stale → 401; byte-identical replay (8 fired at once) → one 200 + seven 409 `WEBHOOK_REPLAYED`; provider retry with a fresh signature → 200 duplicate, no side effects
 - full state-machine edge table; cancellation rules
-- support: grounded answers, ungrounded LLM answer discarded, API failure fallback (Claude mocked)
+- support: answers come through tool calls (trace checked), ungrounded or status-contradicting LLM answers discarded, API failure fallback (Claude mocked)
 
 ## Deploy (Render + Neon + Upstash, all free)
 
