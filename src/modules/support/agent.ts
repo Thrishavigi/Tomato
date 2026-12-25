@@ -1,4 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk';
+import OpenAI from 'openai';
 import { config } from '../../config.js';
 import type { AuthUser } from '../../lib/auth.js';
 import { getOrderForUser } from '../orders/service.js';
@@ -6,7 +7,8 @@ import { TOOL_DEFS, runTool } from './tools.js';
 import type { DelayReport } from './delay.js';
 
 // Support assistant. BOTH paths answer through the same tool calls on real order data:
-//  - LLM path (ANTHROPIC_API_KEY set): Claude decides which tools to call, then writes the answer.
+//  - LLM path (ANTHROPIC_API_KEY -> Claude, else OPENAI_API_KEY -> OpenAI): the model decides which
+//    tools to call, then writes the answer.
 //  - Planner path (no key, API error, refusal, or an answer that fails the grounding checks):
 //    a fixed plan calls the tools (list_my_orders -> get_order_status -> get_rider_location ->
 //    classify_delay) and the answer is composed ONLY from their outputs.
@@ -28,12 +30,6 @@ Rules:
 - Be brief: 1-3 sentences, friendly, no markdown. Do not mention tool names or internal codes.
 - If a tool returns an error (not found / not yours), say you could not find that order for this account.`;
 
-let client: Anthropic | null = null;
-function anthropic(): Anthropic | null {
-  if (!config.anthropicApiKey) return null;
-  return (client ??= new Anthropic({ apiKey: config.anthropicApiKey }));
-}
-
 export interface ToolCall {
   name: string;
   input: Record<string, unknown>;
@@ -48,6 +44,7 @@ export interface SupportAnswer {
   intent: 'where' | 'late';
   delay: DelayReport | null;
   source: 'llm' | 'rules';
+  model?: string; // provider/model that wrote an LLM answer
   tools_used: string[];
   tool_calls: ToolCall[];
   fallback_reason?: string;
@@ -154,81 +151,154 @@ export function contradictsStatus(answer: string, status: string): string | null
 
 // ---------------------------------------------------------------- LLM path
 
+// Shared by both providers: one access-checked tool executor and one grounding record.
+interface Session {
+  user: AuthUser;
+  trace: ToolCall[];
+  grounded: Set<string>; // orders whose status the model actually looked up
+  lastOrderId: string | null;
+}
+
+async function execTool(sess: Session, name: string, input: Record<string, unknown>) {
+  try {
+    const out = await call(sess.user, sess.trace, name, input);
+    if (typeof input.order_id === 'string') {
+      sess.lastOrderId = input.order_id;
+      if (name === 'get_order_status' || name === 'classify_delay') sess.grounded.add(input.order_id);
+    }
+    return { content: JSON.stringify(out), isError: false };
+  } catch (err) {
+    return { content: `Error: ${(err as Error).message}`, isError: true };
+  }
+}
+
+type LoopResult = { text: string } | { reason: string };
+const MAX_TURNS = 6;
+
+/** Claude: Messages API tool-use loop. */
+async function claudeLoop(ai: Anthropic, sess: Session, userText: string): Promise<LoopResult> {
+  const messages: Anthropic.Beta.BetaMessageParam[] = [{ role: 'user', content: userText }];
+  for (let turn = 0; turn < MAX_TURNS; turn++) {
+    const res = await ai.beta.messages.create({
+      model: config.supportModel,
+      max_tokens: 2000,
+      system: SYSTEM,
+      tools: TOOL_DEFS,
+      messages,
+      output_config: { effort: 'low' },
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default',
+    });
+    if (res.stop_reason === 'refusal' || res.stop_reason === 'max_tokens') return { reason: res.stop_reason };
+    if (res.stop_reason === 'tool_use') {
+      messages.push({ role: 'assistant', content: res.content }); // keep blocks unchanged (thinking included)
+      const results: Anthropic.Beta.BetaToolResultBlockParam[] = [];
+      for (const block of res.content) {
+        if (block.type !== 'tool_use') continue;
+        const r = await execTool(sess, block.name, (block.input ?? {}) as Record<string, unknown>);
+        results.push({ type: 'tool_result', tool_use_id: block.id, content: r.content, ...(r.isError ? { is_error: true } : {}) });
+      }
+      messages.push({ role: 'user', content: results });
+      continue;
+    }
+    return { text: res.content.filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === 'text').map((b) => b.text).join(' ').trim() };
+  }
+  return { reason: 'too_many_turns' };
+}
+
+/** OpenAI: Chat Completions function-calling loop, same tools and schemas. */
+async function openaiLoop(oa: OpenAI, sess: Session, userText: string): Promise<LoopResult> {
+  const tools: OpenAI.Chat.ChatCompletionTool[] = TOOL_DEFS.map((t) => ({
+    type: 'function',
+    function: { name: t.name, description: t.description, parameters: t.input_schema },
+  }));
+  const messages: OpenAI.Chat.ChatCompletionMessageParam[] = [
+    { role: 'system', content: SYSTEM },
+    { role: 'user', content: userText },
+  ];
+  for (let turn = 0; turn < MAX_TURNS; turn++) {
+    const res = await oa.chat.completions.create({
+      model: config.openaiModel,
+      messages,
+      tools,
+      max_tokens: 2000, // widely supported by OpenAI-compatible APIs
+      ...(config.openaiModel.startsWith('gpt-5') ? { reasoning_effort: 'low' as const } : {}),
+    });
+    const choice = res.choices[0];
+    if (choice.finish_reason === 'length') return { reason: 'max_tokens' };
+    if (choice.finish_reason === 'content_filter') return { reason: 'refusal' };
+    const msg = choice.message;
+    const calls = (msg.tool_calls ?? []).filter((c) => c.type === 'function');
+    if (calls.length) {
+      messages.push(msg);
+      for (const c of calls) {
+        let input: Record<string, unknown> = {};
+        try {
+          input = JSON.parse(c.function.arguments || '{}');
+        } catch {
+          messages.push({ role: 'tool', tool_call_id: c.id, content: 'Error: arguments were not valid JSON' });
+          continue;
+        }
+        const r = await execTool(sess, c.function.name, input);
+        messages.push({ role: 'tool', tool_call_id: c.id, content: r.content });
+      }
+      continue;
+    }
+    return { text: (msg.content ?? '').trim() };
+  }
+  return { reason: 'too_many_turns' };
+}
+
+let anthropicClient: Anthropic | null = null;
+let openaiClient: OpenAI | null = null;
+
+/** Claude when ANTHROPIC_API_KEY is set, else OpenAI when OPENAI_API_KEY is set, else none. */
+export function llmProvider(): { name: 'anthropic' | 'openai'; model: string } | null {
+  if (config.anthropicApiKey) return { name: 'anthropic', model: config.supportModel };
+  if (config.openaiApiKey) return { name: 'openai', model: config.openaiModel };
+  return null;
+}
+
 export async function ask(user: AuthUser, question: string, orderId?: string): Promise<SupportAnswer> {
   const intent: SupportAnswer['intent'] = LATE_RE.test(question) ? 'late' : 'where';
   if (orderId) await getOrderForUser(user, orderId); // 403/404 early, before spending tokens
 
-  const ai = anthropic();
-  if (!ai) return rulesAnswer(user, question, orderId, 'no_api_key');
+  const provider = llmProvider();
+  if (!provider) return rulesAnswer(user, question, orderId, 'no_api_key');
 
-  const messages: Anthropic.Beta.BetaMessageParam[] = [
-    { role: 'user', content: orderId ? `Order id: ${orderId}\nQuestion: ${question}` : `Question: ${question}` },
-  ];
-  const trace: ToolCall[] = [];
-  const grounded = new Set<string>();
-  let lastOrderId: string | null = orderId ?? null;
-  let reason = 'no_answer';
+  const sess: Session = { user, trace: [], grounded: new Set(), lastOrderId: orderId ?? null };
+  const userText = orderId ? `Order id: ${orderId}\nQuestion: ${question}` : `Question: ${question}`;
+  let reason: string;
 
   try {
-    for (let turn = 0; turn < 6; turn++) {
-      const res = await ai.beta.messages.create({
-        model: config.supportModel,
-        max_tokens: 2000,
-        system: SYSTEM,
-        tools: TOOL_DEFS,
-        messages,
-        output_config: { effort: 'low' },
-        betas: ['server-side-fallback-2026-07-01'],
-        fallbacks: 'default',
-      });
+    const r =
+      provider.name === 'anthropic'
+        ? await claudeLoop((anthropicClient ??= new Anthropic({ apiKey: config.anthropicApiKey })), sess, userText)
+        : await openaiLoop((openaiClient ??= new OpenAI({ apiKey: config.openaiApiKey, baseURL: config.openaiBaseUrl })), sess, userText);
 
-      if (res.stop_reason === 'refusal' || res.stop_reason === 'max_tokens') {
-        reason = res.stop_reason;
-        break;
-      }
-
-      if (res.stop_reason === 'tool_use') {
-        messages.push({ role: 'assistant', content: res.content }); // keep blocks unchanged (thinking included)
-        const results: Anthropic.Beta.BetaToolResultBlockParam[] = [];
-        for (const block of res.content) {
-          if (block.type !== 'tool_use') continue;
-          const input = (block.input ?? {}) as Record<string, unknown>;
-          try {
-            const out = await call(user, trace, block.name, input);
-            if (typeof input.order_id === 'string') {
-              lastOrderId = input.order_id;
-              if (block.name === 'get_order_status' || block.name === 'classify_delay') grounded.add(input.order_id);
-            }
-            results.push({ type: 'tool_result', tool_use_id: block.id, content: JSON.stringify(out) });
-          } catch (err) {
-            results.push({ type: 'tool_result', tool_use_id: block.id, content: `Error: ${(err as Error).message}`, is_error: true });
-          }
-        }
-        messages.push({ role: 'user', content: results });
-        continue;
-      }
-
-      const text = res.content.filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === 'text').map((b) => b.text).join(' ').trim();
-      if (!text || !lastOrderId || !grounded.has(lastOrderId)) {
-        reason = 'ungrounded_answer';
-        break;
-      }
+    if ('reason' in r) reason = r.reason;
+    else if (!r.text || !sess.lastOrderId || !sess.grounded.has(sess.lastOrderId)) reason = 'ungrounded_answer';
+    else {
       // Re-read the truth now (not the model's copy) and check the answer against it.
-      const s = await call(user, trace, 'get_order_status', { order_id: lastOrderId });
-      const contradiction = contradictsStatus(text, s.status);
-      if (contradiction) {
-        reason = `contradiction: ${contradiction}`;
-        break;
+      const s = await call(user, sess.trace, 'get_order_status', { order_id: sess.lastOrderId });
+      const contradiction = contradictsStatus(r.text, s.status);
+      if (contradiction) reason = `contradiction: ${contradiction}`;
+      else {
+        const delay = (await call(user, sess.trace, 'classify_delay', { order_id: sess.lastOrderId })) as DelayReport;
+        return {
+          answer: r.text, order_id: sess.lastOrderId, status: s.status, intent, delay,
+          source: 'llm', model: `${provider.name}/${provider.model}`,
+          tools_used: sess.trace.map((t) => t.name), tool_calls: sess.trace,
+        };
       }
-      const delay = (await call(user, trace, 'classify_delay', { order_id: lastOrderId })) as DelayReport;
-      return { answer: text, order_id: lastOrderId, status: s.status, intent, delay, source: 'llm', tools_used: trace.map((t) => t.name), tool_calls: trace };
     }
   } catch (err) {
     // Network / auth / rate limit: degrade to the planner, never to an invented answer.
-    reason = err instanceof Anthropic.APIError ? `api_error_${err.status}` : 'api_error';
-    console.error('support LLM failed, using planner:', err instanceof Anthropic.APIError ? `${err.status} ${err.message}` : err);
+    const status = (err as { status?: number }).status;
+    reason = status ? `api_error_${status}` : 'api_error';
+    console.error(`support LLM (${provider.name}) failed, using planner:`, status ?? '', (err as Error).message);
   }
   // Fall back to the user's own order (orderId) or the last order the model looked up *successfully*.
-  const fallbackOrder = orderId ?? (lastOrderId && grounded.has(lastOrderId) ? lastOrderId : undefined);
+  const fallbackOrder = orderId ?? (sess.lastOrderId && sess.grounded.has(sess.lastOrderId) ? sess.lastOrderId : undefined);
   return rulesAnswer(user, question, fallbackOrder, reason);
 }
