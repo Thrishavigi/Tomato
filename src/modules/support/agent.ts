@@ -26,7 +26,8 @@ Rules:
 - Never state an order status, rider position, ETA or delay reason unless it came from a tool result in this conversation. If you did not get it from a tool, call the tool.
 - Always call get_order_status before describing an order. For "late"/"delay" questions also call classify_delay. Use get_rider_location when a rider is assigned.
 - If no order id is given, call list_my_orders and use the most recent active (not DELIVERED/CANCELLED) order.
-- Give times in minutes from now and as clock time in IST (Asia/Kolkata).
+- For times, use ONLY the ready-made fields eta_minutes, eta_time_ist, promised_time_ist, delivered_time_ist exactly as given (they are already IST). Never convert or compute times from the ISO timestamps.
+- Whether the order is late comes ONLY from classify_delay (is_late, minutes_late, reasons). Never judge lateness yourself.
 - Be brief: 1-3 sentences, friendly, no markdown. Do not mention tool names or internal codes.
 - If a tool returns an error (not found / not yours), say you could not find that order for this account.`;
 
@@ -157,6 +158,7 @@ interface Session {
   trace: ToolCall[];
   grounded: Set<string>; // orders whose status the model actually looked up
   lastOrderId: string | null;
+  model?: string; // model that actually answered (after any fallback)
 }
 
 async function execTool(sess: Session, name: string, input: Record<string, unknown>) {
@@ -216,14 +218,37 @@ async function openaiLoop(oa: OpenAI, sess: Session, userText: string): Promise<
     { role: 'system', content: SYSTEM },
     { role: 'user', content: userText },
   ];
+  // Model fallback: on overload / rate limit / unknown model, move to the next model in OPENAI_MODEL.
+  // A model that just failed is skipped for 60 s by every request, not retried each time.
+  const available = config.openaiModels.filter((m) => (modelCooldown.get(m) ?? 0) < Date.now());
+  const models = available.length ? available : [...config.openaiModels];
+  const effort = config.openaiReasoningEffort || (models[0].startsWith('gpt-5') ? 'low' : '');
+  const create = async () => {
+    for (;;) {
+      const model = models[0];
+      try {
+        return await oa.chat.completions.create({
+          model,
+          messages,
+          tools,
+          max_tokens: 2000, // widely supported by OpenAI-compatible APIs
+          ...(effort ? { reasoning_effort: effort as OpenAI.ReasoningEffort } : {}),
+        });
+      } catch (err) {
+        const status = (err as { status?: number }).status ?? 0;
+        if ([404, 429, 500, 502, 503].includes(status)) modelCooldown.set(model, Date.now() + 60000);
+        if (models.length > 1 && [404, 429, 500, 502, 503].includes(status)) {
+          console.warn(`support LLM model ${model} unavailable (${status}), trying ${models[1]}`);
+          models.shift();
+          continue;
+        }
+        throw err;
+      }
+    }
+  };
   for (let turn = 0; turn < MAX_TURNS; turn++) {
-    const res = await oa.chat.completions.create({
-      model: config.openaiModel,
-      messages,
-      tools,
-      max_tokens: 2000, // widely supported by OpenAI-compatible APIs
-      ...(config.openaiModel.startsWith('gpt-5') ? { reasoning_effort: 'low' as const } : {}),
-    });
+    const res = await create();
+    sess.model = res.model ?? models[0];
     const choice = res.choices[0];
     if (choice.finish_reason === 'length') return { reason: 'max_tokens' };
     if (choice.finish_reason === 'content_filter') return { reason: 'refusal' };
@@ -249,13 +274,15 @@ async function openaiLoop(oa: OpenAI, sess: Session, userText: string): Promise<
   return { reason: 'too_many_turns' };
 }
 
+const modelCooldown = new Map<string, number>();
+
 let anthropicClient: Anthropic | null = null;
 let openaiClient: OpenAI | null = null;
 
 /** Claude when ANTHROPIC_API_KEY is set, else OpenAI when OPENAI_API_KEY is set, else none. */
 export function llmProvider(): { name: 'anthropic' | 'openai'; model: string } | null {
   if (config.anthropicApiKey) return { name: 'anthropic', model: config.supportModel };
-  if (config.openaiApiKey) return { name: 'openai', model: config.openaiModel };
+  if (config.openaiApiKey) return { name: 'openai', model: config.openaiModels[0] };
   return null;
 }
 
@@ -271,10 +298,16 @@ export async function ask(user: AuthUser, question: string, orderId?: string): P
   let reason: string;
 
   try {
-    const r =
+    const loop =
       provider.name === 'anthropic'
-        ? await claudeLoop((anthropicClient ??= new Anthropic({ apiKey: config.anthropicApiKey })), sess, userText)
-        : await openaiLoop((openaiClient ??= new OpenAI({ apiKey: config.openaiApiKey, baseURL: config.openaiBaseUrl })), sess, userText);
+        ? claudeLoop((anthropicClient ??= new Anthropic({ apiKey: config.anthropicApiKey })), sess, userText)
+        : openaiLoop((openaiClient ??= new OpenAI({ apiKey: config.openaiApiKey, baseURL: config.openaiBaseUrl, maxRetries: 1, timeout: 12000 })), sess, userText);
+    let timer: NodeJS.Timeout | undefined;
+    const budget = new Promise<LoopResult>((resolve) => {
+      timer = setTimeout(() => resolve({ reason: 'llm_timeout' }), config.supportLlmBudgetMs);
+    });
+    loop.catch(() => {}); // if the budget wins, a late rejection must not crash the process
+    const r = await Promise.race([loop, budget]).finally(() => clearTimeout(timer));
 
     if ('reason' in r) reason = r.reason;
     else if (!r.text || !sess.lastOrderId || !sess.grounded.has(sess.lastOrderId)) reason = 'ungrounded_answer';
@@ -287,7 +320,7 @@ export async function ask(user: AuthUser, question: string, orderId?: string): P
         const delay = (await call(user, sess.trace, 'classify_delay', { order_id: sess.lastOrderId })) as DelayReport;
         return {
           answer: r.text, order_id: sess.lastOrderId, status: s.status, intent, delay,
-          source: 'llm', model: `${provider.name}/${provider.model}`,
+          source: 'llm', model: `${provider.name}/${sess.model ?? provider.model}`,
           tools_used: sess.trace.map((t) => t.name), tool_calls: sess.trace,
         };
       }
