@@ -175,6 +175,10 @@ describe('support', () => {
     expect(r.statusCode).toBe(200);
     expect(r.json()).toMatchObject({ order_id: orderId, status: 'READY' });
     expect(r.json().answer).toMatch(/ready/i);
+    // The answer came through tool calls, and the trace shows the real status the tool returned.
+    const calls = r.json().tool_calls as Array<{ name: string; output: any }>;
+    expect(calls.map((c) => c.name)).toEqual(['list_my_orders', 'get_order_status', 'classify_delay']);
+    expect(calls[1].output.status).toBe('READY');
 
     const other = await actors(app, 0, 0, 1);
     const denied = await app.inject({ method: 'POST', url: '/api/support/ask', headers: auth(other.customers[0].token), payload: { question: 'why is it late?', order_id: orderId } });
