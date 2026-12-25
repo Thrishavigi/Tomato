@@ -23,16 +23,28 @@ const SECRET = process.env.WEBHOOK_SECRET ?? 'whsec_aiopen_r2_test';
 const CENTER = { lat: 12.9716, lng: 77.5946 };
 
 type LatLng = { lat: number; lng: number };
-const stats = { http: 0, errors: 0, accepted: 0, acceptConflicts: 0, delivered: 0, pings: 0, assignMs: [] as number[] };
+const stats = { http: 0, errors: 0, netRetries: 0, accepted: 0, acceptConflicts: 0, delivered: 0, pings: 0, assignMs: [] as number[] };
 const readyAt = new Map<string, number>();
 
 async function call(method: string, path: string, token?: string, body?: unknown, headers: Record<string, string> = {}) {
   stats.http++;
-  const res = await fetch(BASE + path, {
+  const init = {
     method,
     headers: { ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers },
     body: body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined,
-  });
+  };
+  // Hosting proxies recycle connections (HTTP/2 GOAWAY): retry network-level failures like a real
+  // client would. Safe because every write here is idempotent (Idempotency-Key, event ids, state checks).
+  let res: Response | undefined;
+  for (let attempt = 1; !res; attempt++) {
+    try {
+      res = await fetch(BASE + path, init);
+    } catch (err) {
+      stats.netRetries++;
+      if (attempt >= 4) throw err;
+      await sleep(200 * attempt);
+    }
+  }
   const text = await res.text();
   let data: any = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
@@ -161,7 +173,7 @@ async function main() {
   console.log(`orders delivered   ${stats.delivered}/${ORDERS}`);
   console.log(`offers accepted    ${stats.accepted}  (accept conflicts ${stats.acceptConflicts})`);
   console.log(`assign latency     p50 ${pct(stats.assignMs, 50)} ms, p95 ${pct(stats.assignMs, 95)} ms (READY -> rider accepted)`);
-  console.log(`http requests      ${stats.http}, 5xx ${stats.errors}, pings ${stats.pings}`);
+  console.log(`http requests      ${stats.http}, 5xx ${stats.errors}, network retries ${stats.netRetries}, pings ${stats.pings}`);
   console.log('integrity          ', integrity);
   process.exit(integrity?.ok && stats.errors === 0 ? 0 : 1);
 }
