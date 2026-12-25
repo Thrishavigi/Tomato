@@ -89,13 +89,35 @@ describe('payment webhook', () => {
     expect(rows[0].payment_status).toBe('PENDING');
   });
 
-  it('processes a valid event exactly once, even when delivered concurrently', async () => {
+  it('a byte-identical resend (replay attack) is rejected with 409, even when fired concurrently', async () => {
     const o = (await placeOrder(app, a.customers[0].token, a.restaurants[0].id)).json();
-    const res = await Promise.all(Array.from({ length: 8 }, () => pay(app, o.id, o.total, 'evt_dupe')));
-    expect(res.every((r) => r.statusCode === 200)).toBe(true);
-    expect(res.filter((r) => r.json().duplicate)).toHaveLength(7);
+    const raw = JSON.stringify({ id: 'evt_replay', type: 'payment.succeeded', data: { order_id: o.id, amount: o.total } });
+    const sig = sign(SECRET, raw);
+    const res = await Promise.all(Array.from({ length: 8 }, () => post(raw, sig)));
+    expect(res.filter((r) => r.statusCode === 200)).toHaveLength(1);
+    expect(res.filter((r) => r.statusCode === 409 && r.json().error.code === 'WEBHOOK_REPLAYED')).toHaveLength(7);
     const { rows } = await pool.query(`SELECT count(*)::int n FROM order_events WHERE order_id = $1 AND type = 'PAYMENT_SUCCEEDED'`, [o.id]);
     expect(rows[0].n).toBe(1);
+  });
+
+  it('a provider retry (same event id, fresh signature) is accepted idempotently with no side effects', async () => {
+    const o = (await placeOrder(app, a.customers[0].token, a.restaurants[0].id)).json();
+    const raw = JSON.stringify({ id: 'evt_retry', type: 'payment.succeeded', data: { order_id: o.id, amount: o.total } });
+    const now = Math.floor(Date.now() / 1000);
+    const first = await post(raw, sign(SECRET, raw, now - 2));
+    const retry = await post(raw, sign(SECRET, raw, now));
+    expect(first.json()).toMatchObject({ received: true, payment_status: 'PAID' });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json()).toMatchObject({ received: true, duplicate: true });
+    const { rows } = await pool.query(`SELECT count(*)::int n FROM order_events WHERE order_id = $1 AND type = 'PAYMENT_SUCCEEDED'`, [o.id]);
+    expect(rows[0].n).toBe(1);
+  });
+
+  it('a rejected delivery (unknown order) is not remembered, so a corrected retry still works', async () => {
+    const raw = JSON.stringify({ id: 'evt_unknown', type: 'payment.succeeded', data: { order_id: '00000000-0000-0000-0000-000000000000', amount: 10 } });
+    const sig = sign(SECRET, raw);
+    expect((await post(raw, sig)).statusCode).toBe(404);
+    expect((await post(raw, sig)).statusCode).toBe(404); // not 409: nothing was committed
   });
 
   it('rejects an amount that does not match the order total', async () => {

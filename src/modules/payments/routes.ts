@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { tx } from '../../lib/db.js';
+import { pool, tx } from '../../lib/db.js';
 import { config } from '../../config.js';
 import { AppError } from '../../lib/errors.js';
 import { bus } from '../../lib/bus.js';
@@ -16,6 +16,13 @@ interface WebhookBody {
   id: string;
   type: string;
   data: { order_id: string; amount?: number };
+}
+
+/** Signatures older than the tolerance window can never be replayed (they fail the timestamp check). */
+export async function pruneWebhookDeliveries() {
+  await pool.query(`DELETE FROM webhook_deliveries WHERE received_at < now() - ($1::int * interval '1 second')`, [
+    config.webhookToleranceSeconds * 2,
+  ]);
 }
 
 export async function paymentRoutes(app: FastifyInstance) {
@@ -39,8 +46,10 @@ export async function paymentRoutes(app: FastifyInstance) {
           summary: 'Mock payment provider webhook (HMAC-signed)',
           description:
             'Header X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>. ' +
-            'Bad signature -> 401 INVALID_SIGNATURE. Timestamp older/newer than 5 min (replay) -> 401 STALE_TIMESTAMP. ' +
-            'Same event id again -> 200 {duplicate:true}, no side effects. payment.succeeded marks the order PAID, which unlocks restaurant acceptance.',
+            'Bad signature -> 401 INVALID_SIGNATURE. Timestamp older/newer than 5 min -> 401 STALE_TIMESTAMP. ' +
+            'Byte-identical resend of a request already received (replay) -> 409 WEBHOOK_REPLAYED. ' +
+            'Same event id re-signed with a new timestamp (provider retry) -> 200 {duplicate:true}, no side effects. ' +
+            'payment.succeeded marks the order PAID, which unlocks restaurant acceptance.',
           headers: { type: 'object', properties: { 'x-signature': { type: 'string' } } },
         },
       },
@@ -62,9 +71,19 @@ export async function paymentRoutes(app: FastifyInstance) {
           throw new AppError(400, 'VALIDATION_ERROR', 'data.order_id must be an order id');
         }
 
-        // 3. Process exactly once per event id. The INSERT ... ON CONFLICT is the idempotency gate:
+        // 3. Replay protection, part 2: the exact same signed request seen before = replay attack.
+        //    (A real provider retry re-signs with a fresh timestamp, so its signature differs
+        //    and it falls through to the event-id idempotency check below.)
+        // 4. Process exactly once per event id. The INSERT ... ON CONFLICT is the idempotency gate:
         //    concurrent deliveries of one event serialise on the primary key; one wins.
         const result = await tx(async (c) => {
+          const fresh = await c.query(
+            'INSERT INTO webhook_deliveries (signature, event_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING signature',
+            [check.signature, b.id],
+          );
+          if (!fresh.rows[0]) {
+            throw new AppError(409, 'WEBHOOK_REPLAYED', 'This exact signed request was already received; replays are rejected');
+          }
           const ins = await c.query(
             `INSERT INTO payment_events (event_id, order_id, type, amount, outcome, payload)
              VALUES ($1, $2, $3, $4, 'processing', $5) ON CONFLICT (event_id) DO NOTHING RETURNING event_id`,

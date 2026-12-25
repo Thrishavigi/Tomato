@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 // Signed over the RAW body bytes: re-serialising parsed JSON could reorder keys and break the HMAC.
 
 export type SignatureCheck =
-  | { ok: true; timestamp: number }
+  | { ok: true; timestamp: number; signature: string }
   | { ok: false; code: 'MISSING_SIGNATURE' | 'MALFORMED_SIGNATURE' | 'INVALID_SIGNATURE' | 'STALE_TIMESTAMP'; message: string };
 
 export function sign(secret: string, rawBody: string, t = Math.floor(Date.now() / 1000)): string {
@@ -44,5 +44,5 @@ export function verifySignature(
   if (Math.abs(nowSeconds - t) > toleranceSeconds) {
     return { ok: false, code: 'STALE_TIMESTAMP', message: `Timestamp outside the ${toleranceSeconds}s tolerance window` };
   }
-  return { ok: true, timestamp: t };
+  return { ok: true, timestamp: t, signature: `${t}:${v1.toLowerCase()}` };
 }
