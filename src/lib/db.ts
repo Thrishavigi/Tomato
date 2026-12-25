@@ -6,11 +6,17 @@ pg.types.setTypeParser(1700, (v) => (v === null ? null : Number(v)));
 // bigint (count(*), bigserial)
 pg.types.setTypeParser(20, (v) => (v === null ? null : Number(v)));
 
+// Hosted Postgres (Neon) needs TLS; local does not. We take the TLS decision from the URL and
+// then strip the libpq-style params, so pg's changing interpretation of sslmode can't override it.
+const dbUrl = new URL(config.databaseUrl);
+const wantsTls = dbUrl.searchParams.has('sslmode') || dbUrl.hostname.endsWith('neon.tech');
+dbUrl.searchParams.delete('sslmode');
+dbUrl.searchParams.delete('channel_binding');
+
 export const pool = new pg.Pool({
-  connectionString: config.databaseUrl,
+  connectionString: dbUrl.toString(),
   max: config.pgPoolMax,
-  // Neon / hosted Postgres need TLS; local does not.
-  ssl: /sslmode=require|neon\.tech/.test(config.databaseUrl) ? { rejectUnauthorized: false } : undefined,
+  ssl: wantsTls ? { rejectUnauthorized: true } : undefined, // verify the server certificate
 });
 
 export type Db = pg.Pool | pg.PoolClient;
