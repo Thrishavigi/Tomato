@@ -275,8 +275,8 @@ my direction, and I kept what held up under testing and changed what didn't.
   environment (none in the repo).
 - **Calls I made during the build:**
   - When the OpenAI key had no credits, I moved AI support to **Gemini** through its
-    OpenAI-compatible API, and picked `gemini-3.5-flash-lite` with thinking off after measuring
-    44 s vs 1-4 s per answer.
+    OpenAI-compatible API. I picked `gemini-3.5-flash-lite` with thinking off after measuring it:
+    about 1-4 s per answer, against 44 s for `gemini-3.5-flash` with its default thinking.
   - I switched **lost-rider recovery off on the live site** (`REASSIGN_LOST_RIDERS=false`) when it
     pulled 121 abandoned test orders back into dispatch, which could have taken riders from the
     evaluators' tests.
@@ -292,7 +292,7 @@ my direction, and I kept what held up under testing and changed what didn't.
 | Simulator crashed mid-run on the live host | HTTP/2 `GOAWAY` from the proxy | Retries on network errors |
 | Support said "arrives 1:48 PM, ahead of the promised 1:42" | Reading real answers | The model was converting UTC to IST itself. Tools now return ready-made IST times, and the prompt forbids converting |
 | A trick question tried to make support claim the order was on the way | Prompt-injection test | The contradiction guard re-reads the real status and discards the model's answer |
-| The ping guard refused real riders | A failing test | Placing test riders via `/api/eval/actors` counted as a ping; placement is now exempt |
+| The ping guard refused a rider one ping early | A failing test | Placing a test rider via `/api/eval/actors` counted as a ping; placement is now exempt |
 | Lost-rider recovery re-dispatched 121 old test orders live | The live contract check got an offer for the wrong order | Cleaned the test data and switched the feature off live |
 | Surge inflated by old test orders across the city | A live surge check | Surge is measured per 5 km zone around the restaurant |
 
@@ -310,5 +310,5 @@ my direction, and I kept what held up under testing and changed what didn't.
 ### Where I did not use AI
 
 - The product and trade-off decisions above, and what goes live.
-- Accounts, secrets and hosting.
+- Creating the accounts (GitHub, Neon, Upstash, Render, cron-job.org) and entering every secret.
 - The final review of what is submitted.
