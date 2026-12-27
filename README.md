@@ -259,14 +259,57 @@ across 34,922 requests; READY → rider accepted **p50 1.0 s, p95 1.9 s**.
 
 ## AI usage log
 
-Built with Claude Code (Anthropic) as a pair programmer. I wrote the requirements, picked the stack,
-reviewed every file, ran every test and the simulator myself, and can explain each line.
+I built this with **Claude Code** (Anthropic) as my coding agent. Being honest about the split:
+the AI wrote most of the code, the tests, the simulator and these docs. My part was the brief,
+the decisions, the accounts and deployment, and checking that what it built actually works.
 
-| Area | How AI was used | What I checked / changed |
+### What I did
+
+- Gave it the full Round 2 brief and the exact test-hook contract, and chose between the options it
+  proposed: Node + TypeScript, and Render + Neon + Upstash so everything runs free until 31 Jan.
+- Created and wired up every external piece myself: the GitHub repo, the Neon Postgres project, the
+  Upstash Redis database, the Render blueprint (Singapore region), the cron-job.org keep-alive ping,
+  and the AI provider keys in Render's environment (never in the repo).
+- Made the product calls when something didn't fit:
+  - The OpenAI key had no credits, so I switched AI support to **Gemini** through its
+    OpenAI-compatible API, and chose `gemini-3.5-flash-lite` with thinking off after we measured
+    44 s vs 1-4 s per answer.
+  - I turned **lost-rider recovery off on the live site** (`REASSIGN_LOST_RIDERS=false`) after it
+    pulled 121 abandoned test orders back into dispatch, because that could take riders away from
+    the evaluators' tests.
+  - I asked for the bonus extras (surge pricing, offer push, ops map, ping guard, metrics) and for
+    the README to show real screenshots instead of only text.
+- Went through the live results with it after every deploy. The core files I walk through are
+  dispatch locking (`src/modules/dispatch/service.ts`), the location store
+  (`src/modules/riders/locationStore.ts`), the webhook (`src/modules/payments/routes.ts`) and the
+  support agent (`src/modules/support/agent.ts`).
+
+### Where the AI got it wrong, and how it was caught
+
+| What broke | How we found it | Fix |
 |---|---|---|
-| Architecture | Discussed options: Postgres queue vs BullMQ, Redis GEO vs PostGIS, SSE vs WebSocket | Chose Postgres queue for transactional enqueue (outbox), Redis GEO for write volume, SSE for one-way tracking |
-| Scaffolding | Generated module skeletons, schema, route schemas | Read through every query; added the DB constraints as a last line of defence |
-| Dispatch concurrency | Drafted the lock ordering and conditional updates | The simulator showed 11 `RIDER_AT_CAPACITY` conflicts. Root cause: a pending-offer subquery inside `SELECT ... FOR UPDATE` used a pre-lock snapshot (READ COMMITTED). Split into lock-then-count, and added a regression test that fails on the old code |
-| Tests | Generated race tests and the simulator | Made sure each test fails when the protection is removed |
-| AI support | Tool-use loop with the Claude API, mocked in tests | Added the grounding rule (answer discarded unless the status tool ran for that order) and the rules-engine fallback |
-| Docs | Drafted README / ARCHITECTURE | Edited for accuracy against the code |
+| A capacity-2 rider could hold 3 live offers | The simulator showed 11 `RIDER_AT_CAPACITY` conflicts | Under READ COMMITTED, a count inside `SELECT ... FOR UPDATE` read data from before the lock. Lock the rider first, count in a separate query. A regression test fails on the old code |
+| Boot-time migration lock unsafe on Neon | Connecting to Neon's pooled endpoint | A session advisory lock doesn't survive Neon's connection pooler (PgBouncer); switched to a transaction-scoped lock |
+| Simulator crashed mid-run on the live host | HTTP/2 `GOAWAY` from the proxy | Retries on network errors in the simulator |
+| Gemini said "arrives 1:48 PM, ahead of the promised 1:42" | Reading real answers | The model was converting UTC to IST itself. Tools now return ready-made IST times, and the prompt forbids converting |
+| A trick question tried to make support claim the order was on the way | Prompt-injection test | The contradiction guard re-reads the real status and throws the LLM answer away |
+| The ping guard refused real riders | A failing test | Placing test riders via `/api/eval/actors` counted as a ping; placement is now exempt |
+| Lost-rider recovery re-dispatched 121 old test orders live | The live contract check got an offer for the wrong order | Cleaned the test data and switched the feature off on the live site |
+| The surge factor was inflated by old test orders across the city | A live surge check | Surge is now measured per 5 km zone around the restaurant |
+
+### How the work was checked
+
+- 46 integration tests against real Postgres and Redis. For the race, batching and lost-rider
+  tests, we turned the protection off and confirmed the test then fails, so the tests aren't
+  passing by accident.
+- The simulator run against the live deployment: 100 riders, 300 orders in 2 minutes, 0 double
+  assignments, 0 riders over capacity, 0 errors, with the integrity endpoint at all zeros.
+- Live contract checks of every required endpoint and test hook after each deploy, and live checks
+  of the webhook (forged / tampered / stale / replayed) and AI support (grounded answers, trick
+  question, someone else's order).
+
+### Where AI was not used
+
+- Choosing the product trade-offs above (Gemini, switching a feature off live, what to show).
+- Creating the accounts, secrets and hosting, and deciding which settings go live.
+- The final call on what is submitted.
