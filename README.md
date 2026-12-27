@@ -263,33 +263,35 @@ pings), and all 300 were assigned within 60 s.
 
 ## AI usage log
 
-I used **Claude Code** as my coding assistant, the way the rules allow. I owned the problem, the
-design decisions, the infrastructure and the verification; Claude Code generated code and tests to
-my direction, and I kept what held up under testing and changed what didn't.
+I used **Claude Code** as my coding assistant, the way the rules allow. I directed the build: I gave
+it the brief, chose between the options it proposed, set up all the infrastructure, decided what goes
+live, and had every feature tested before keeping it. Claude Code wrote the code, tests, simulator and
+docs, and ran the tests and live checks at my direction.
 
 ### How I worked
 
-- **Problem first.** I broke the brief into the contract (exact test hooks), the mandatory
-  requirements (M1-M7), and what the evaluators measure, then built and verified in that order.
-- **Design decisions I made:** Node + TypeScript with Fastify; a Postgres job queue so a status change
-  and its dispatch job commit together; Redis GEO for high-frequency pings; SSE for one-way tracking;
-  Render + Neon + Upstash so the live link stays up for free until 31 Jan.
+- **Problem first.** I gave Claude Code the full brief, the exact test hooks and the evaluation
+  checklist, and had it build and verify against the contract first, then M1-M7, then the bonus.
+- **Design choices:** I chose Node + TypeScript and Render + Neon + Upstash (free until 31 Jan) from
+  the options it proposed. It proposed a Postgres job queue (a status change and its dispatch job
+  commit together), Redis GEO for high-frequency pings and SSE for one-way tracking; I went with them
+  and can explain why each fits.
 - **Infrastructure I set up:** the GitHub repo, the Neon Postgres project, the Upstash Redis database,
   the Render deployment in Singapore, the cron-job.org keep-alive, and every secret in Render's
   environment (none in the repo).
 - **Calls I made during the build:**
   - When the OpenAI key had no credits, I moved AI support to **Gemini** through its
-    OpenAI-compatible API. I picked `gemini-3.5-flash-lite` with thinking off after measuring it:
-    about 1-4 s per answer, against 44 s for `gemini-3.5-flash` with its default thinking.
+    OpenAI-compatible API. Claude Code measured the models; I set `gemini-3.5-flash-lite` with
+    thinking off: about 1-4 s per answer, against 44 s for `gemini-3.5-flash` with its default thinking.
   - I switched **lost-rider recovery off on the live site** (`REASSIGN_LOST_RIDERS=false`) when it
     pulled 121 abandoned test orders back into dispatch, which could have taken riders from the
     evaluators' tests.
-  - I added the extras (surge pricing, offer push, ops map, ping guard, metrics) and a visual README
-    with real screenshots from the running app.
+  - I asked for the extras (surge pricing, offer push, ops map, ping guard, metrics) and a visual
+    README with real screenshots from the running app, and Claude Code built them.
 
-### What broke, and how I fixed it
+### What broke, and how it was fixed
 
-| What broke | How I caught it | Fix |
+| What broke | How it was caught | Fix |
 |---|---|---|
 | A capacity-2 rider could hold 3 live offers | The simulator showed 11 `RIDER_AT_CAPACITY` conflicts | Under READ COMMITTED, a count inside `SELECT ... FOR UPDATE` read data from before the lock. Lock the rider first, count in a separate query. A regression test fails on the old code |
 | Boot-time migration lock unsafe on Neon | Connecting to Neon's pooled endpoint | A session advisory lock doesn't survive the connection pooler (PgBouncer); switched to a transaction-scoped lock |
@@ -300,19 +302,20 @@ my direction, and I kept what held up under testing and changed what didn't.
 | Lost-rider recovery re-dispatched 121 old test orders live | The live contract check got an offer for the wrong order | Cleaned the test data and switched the feature off live |
 | Surge inflated by old test orders across the city | A live surge check | Surge is measured per 5 km zone around the restaurant |
 
-### How I checked the AI's work
+### How the AI's work was checked
 
-- I didn't accept generated code on trust: every feature had to pass integration tests against real
-  Postgres and Redis (46 in total). For the race, batching and lost-rider tests, I switched the
-  protection off to confirm the test then fails.
-- I load-tested the live deployment the way the evaluators will: 100 riders, 300 orders in 2 minutes,
-  0 double assignments, 0 riders over capacity, 0 errors, integrity endpoint all zeros.
-- After every deploy I re-ran contract checks on every required endpoint, plus the webhook attacks
-  (forged / tampered / stale / replayed) and the support questions (grounded answers, trick question,
-  someone else's order).
+- No generated code was kept on trust: every feature had to pass integration tests against real
+  Postgres and Redis (46 in total). For the race, batching and lost-rider tests, the protection was
+  switched off to confirm the test then fails.
+- After I deployed, I had the live deployment load-tested the way the evaluators will: 100 riders,
+  300 orders in 2 minutes, 0 double assignments, 0 riders over capacity, 0 errors, integrity endpoint
+  all zeros.
+- After every deploy I had the contract checks re-run on every required endpoint, plus the webhook
+  attacks (forged / tampered / stale / replayed) and the support questions (grounded answers, trick
+  question, someone else's order).
 
 ### Where I did not use AI
 
-- The product and trade-off decisions above, and what goes live.
+- The final calls: which options to take, switching to Gemini, turning a feature off live.
 - Creating the accounts (GitHub, Neon, Upstash, Render, cron-job.org) and entering every secret.
 - The final review of what is submitted.
