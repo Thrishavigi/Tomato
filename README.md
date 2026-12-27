@@ -265,8 +265,7 @@ pings), and all 300 were assigned within 60 s.
 
 I used **Claude Code** as my coding assistant, the way the rules allow. I directed the build: I gave
 it the brief, chose between the options it proposed, set up all the infrastructure, decided what goes
-live, and had every feature tested before keeping it. Claude Code wrote the code, tests, simulator and
-docs, and ran the tests and live checks at my direction.
+live, and had every feature tested before keeping it.
 
 ### How I worked
 
