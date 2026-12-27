@@ -32,3 +32,7 @@ services:
         sync: false
       - key: PG_POOL_MAX
         value: "8"
+      # Off live: automated test riders accept and then stop pinging, and their abandoned orders
+      # would come back into dispatch and take riders from later tests. See README feature status.
+      - key: REASSIGN_LOST_RIDERS
+        value: "false"

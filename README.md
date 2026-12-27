@@ -228,6 +228,10 @@ curl -XPOST $H/api/riders/$RIDER/offers/$OFFER/accept -H "authorization: Bearer 
 **Measured on the live deployment** (Render free tier, Singapore; `RIDERS=100 ORDERS=300 ORDER_WINDOW_S=120 npm run simulate`):
 300/300 orders delivered, **0 double assignments, 0 riders over capacity, 0 accept conflicts, 0 5xx**
 across 34,922 requests; READY → rider accepted **p50 1.0 s, p95 1.9 s**.
+A second run, started right after a redeploy, gave the same result (300/300, 0 double assignments,
+0 over capacity, 0 5xx in 38,883 requests) with p50 1.9 s, p95 11.7 s. `/metrics` showed the slow
+tail was orders waiting for a free rider (300 orders vs 200 rider slots; 0 expired offers, 0 refused
+pings), and all 300 were assigned within 60 s.
 
 ## Tests
 

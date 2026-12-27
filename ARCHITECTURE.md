@@ -173,6 +173,11 @@ re-checked under the lock, so a ping that arrives meanwhile wins. The customer's
 `PICKED_UP` from the old rider is refused. After `PICKED_UP` we never reassign (the food is with
 the rider): the delay report shows `RIDER_SIGNAL_LOST` for ops instead.
 
+**Off on the live deployment** (`REASSIGN_LOST_RIDERS=false`). Automated test riders accept and then
+stop pinging, so with recovery on their abandoned orders come back into dispatch and take riders from
+later tests; the first time it ran live it re-released 121 such orders. In production, where riders
+are real apps, it would be on.
+
 ## Realtime tracking and ETA
 
 SSE (`GET /api/orders/:id/track`) instead of WebSocket: the traffic is one-way, works through
